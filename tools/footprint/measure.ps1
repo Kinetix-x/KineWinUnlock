@@ -20,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 
 if ([string]::IsNullOrWhiteSpace($Exe)) {
     $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-    $Exe = Join-Path $root 'dist\app\btwu.exe'
+    $Exe = Join-Path $root 'dist\app\KineWinUnlock.exe'
 }
 if (-not (Test-Path -LiteralPath $Exe)) { throw "not built yet: $Exe  (run build.cmd first)" }
 
@@ -129,7 +129,7 @@ $rows = @()
 foreach ($m in @('run', 'tray')) { $rows += Measure-Mode -Mode $m }
 
 $lines = @()
-$lines += "btwu footprint report  ($(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))"
+$lines += "KineWinUnlock footprint report  ($(Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))"
 $lines += "exe: $Exe"
 $lines += "warmup ${WarmupSeconds}s excluded, then a ${SettleSeconds}s measurement window per mode"
 $lines += ''

@@ -34,7 +34,9 @@ public sealed class PresenceMonitor : IAsyncDisposable
 
         /// <summary>HID class verified for this device on the current connection; null = not verified yet.</summary>
         public HidKind? Verified { get; set; }
-        public string Why { get; set; } = "";
+        public IDisposable? Subscription { get; set; }
+        public bool IsPeripheral => DeviceNodes.IsPeripheral(Kind);
+        public Task? Opening { get; set; }
 
         /// <summary>Attempts since the last successful open, and when the next one is allowed.</summary>
         public int OpenFailures { get; set; }
@@ -62,10 +64,12 @@ public sealed class PresenceMonitor : IAsyncDisposable
     readonly CancellationTokenSource _cts = new();
     readonly object _gate = new();
 
+    readonly SemaphoreSlim _wake = new(0, 1);
+    readonly bool _checkHid;
     bool _present;
     bool _everPresent;
     long _sinceTicks;
-    long _lastRawConnectedTick;
+    long _disconnectedTick;
 
     /// <summary>The undebounced answer, and when it last went true. See <see cref="RawConnected"/>.</summary>
     bool _rawConnected;
@@ -76,6 +80,7 @@ public sealed class PresenceMonitor : IAsyncDisposable
     public PresenceMonitor(AppConfig cfg)
     {
         _cfg = cfg;
+        _checkHid = !string.Equals(cfg.RequiredHidKind, "Any", StringComparison.OrdinalIgnoreCase);
         foreach (var trigger in cfg.Triggers)
             _entries.Add(new Entry { Id = trigger.Id, Name = trigger.Name, Kind = trigger.Kind });
     }
@@ -111,76 +116,92 @@ public sealed class PresenceMonitor : IAsyncDisposable
             var lines = new List<string>(_entries.Count);
             foreach (var entry in _entries)
             {
-                var hid = entry.Verified is { } kind ? kind.ToString() : "未验证（本次未连接过）";
-                var verdict = entry.Verified is null ? "—" : Accepted(entry) ? "接受" : "拒绝";
+                var hid = !_checkHid ? "不检查类别" : entry.Verified?.ToString() ?? "未验证";
+                var verdict = !entry.Connected ? "—" : Accepted(entry) ? "接受" : "拒绝";
                 lines.Add($"{entry.Name}: {hid} / {verdict} / {(entry.Connected ? "已连接" : "未连接")}");
             }
             return lines;
         }
     }
 
-    public async Task StartAsync()
+    public async Task StartAsync(Func<bool, long, int>? publish = null)
     {
-        var nowTick = Environment.TickCount64;
-        foreach (var entry in _entries) await OpenAsync(entry, nowTick);
-        await PollAsync();
-        _loop = Task.Run(() => LoopAsync(_cts.Token));
-        Log.Info($"monitoring {_entries.Count} device(s): {string.Join(" | ", _entries.Select(e => e.Name))}");
-        Log.Info($"grace {_cfg.GraceSeconds}s, poll {_cfg.PollSeconds}s, lockOnAbsence={_cfg.LockOnAbsence}");
-        Log.Info($"trigger gate: {HidGate.RequirementText(_cfg.RequiredHidKind)}");
-    }
-
-    async Task LoopAsync(CancellationToken ct)
-    {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(Math.Max(1, _cfg.PollSeconds)));
-        try
+        var now = Environment.TickCount64;
+        foreach (var entry in _entries)
         {
-            while (await timer.WaitForNextTickAsync(ct))
-            {
-                // One bad poll must not end presence monitoring for the rest of the session. With this
-                // loop gone the agent stops noticing departures, so it never locks again - and nothing
-                // in the UI would say so. Same failure shape as the heartbeat loop's 2026-10-14 death.
-                try
-                {
-                    await PollAsync();
-                }
-                catch (Exception ex)
-                {
-                    Log.Warn($"poll iteration failed, continuing: {ex.GetType().Name}: {ex.Message}");
-                }
-            }
+            if (entry.IsPeripheral)
+                entry.Subscription = DeviceNodes.Watch(entry.Kind, entry.Id, Wake);
+            else
+                entry.Opening = OpenAsync(entry, now);
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { Log.Error($"poll loop died: {ex}"); }
+        // The diagnostic CLI expects the initial device summaries when StartAsync returns.
+        // A resident agent can publish the first ready device without waiting for others.
+        if (publish is null) await Task.WhenAll(_entries.Select(e => e.Opening ?? Task.CompletedTask));
+        _loop = LoopAsync(publish, _cts.Token);
+        Log.Info($"monitoring {_entries.Count} device(s), poll {_cfg.PollSeconds}s, " +
+                 $"lockOnAbsence={_cfg.LockOnAbsence}, {HidGate.RequirementText(_cfg.RequiredHidKind)}");
     }
 
-    async Task PollAsync()
+    // WinRT callbacks may arrive concurrently. Coalesce bursts without running any
+    // Bluetooth, registry or disk work on the callback thread.
+    void Wake()
+    {
+        if (_wake.CurrentCount != 0) return;
+        try { _wake.Release(); }
+        catch (SemaphoreFullException) { }
+    }
+
+    void OnBleChanged(BluetoothLEDevice sender, object args) => Wake();
+    void OnClassicChanged(BluetoothDevice sender, object args) => Wake();
+
+    async Task LoopAsync(Func<bool, long, int>? publish, CancellationToken ct)
+    {
+        var backstop = Math.Clamp(_cfg.PollSeconds, 1, 3600) * 1000;
+        while (!ct.IsCancellationRequested)
+        {
+            int delay;
+            try
+            {
+                Poll();
+                delay = Math.Min(backstop, publish?.Invoke(_rawConnected, _rawSinceTicks) ?? backstop);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn($"poll or publication failed, retrying: {ex.Message}");
+                delay = 1000;
+            }
+            try { await _wake.WaitAsync(delay, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+        }
+    }
+
+    void Poll()
     {
         var nowTick = Environment.TickCount64;
         var anyConnected = false;
         foreach (var entry in _entries)
         {
-            // Reopening is what makes a device that is currently offline become usable again, but a
-            // device that cannot be opened at all would otherwise be retried - and complained about -
-            // on every single tick, forever.
-            if (entry.Ble is null && entry.Classic is null && nowTick >= entry.NextOpenTick)
-                await OpenAsync(entry, nowTick);
+            // A slow/offline peripheral must not stall revocation for another one.
+            if (entry.Opening is { IsCompleted: false }) continue;
+            if (!entry.IsPeripheral && entry.Ble is null && entry.Classic is null && nowTick >= entry.NextOpenTick)
+            {
+                entry.Opening = OpenAsync(entry, nowTick);
+                if (!entry.Opening.IsCompleted) continue;
+            }
 
             var connected = false;
             try
             {
-                connected = entry.Ble is not null
+                connected = entry.IsPeripheral ? DeviceNodes.Connected(entry.Kind, entry.Id)
+                    : entry.Ble is not null
                     ? entry.Ble.ConnectionStatus == BluetoothConnectionStatus.Connected
                     : entry.Classic is not null && entry.Classic.ConnectionStatus == BluetoothConnectionStatus.Connected;
             }
             catch
             {
                 // the handle went stale (radio restart / device re-pair) - reopen on the next poll
-                entry.Ble?.Dispose();
-                entry.Ble = null;
-                entry.Classic?.Dispose();
-                entry.Classic = null;
-                entry.Kind = "";
+                Close(entry);
+                OpenFailed(entry, nowTick, "连接状态读取失败");
             }
 
             if (connected != entry.Connected)
@@ -188,9 +209,9 @@ public sealed class PresenceMonitor : IAsyncDisposable
                 entry.Connected = connected;
                 // The HID class is re-read on every fresh connection instead of being trusted from
                 // config.json: a device can be re-paired, re-flashed or replaced by a same-id clone.
-                if (connected) Verify(entry); else entry.Verified = null;
+                entry.Verified = null;
+                if (connected && _checkHid && !entry.IsPeripheral) Verify(entry);
                 RaiseDeviceEvent($"{entry.Name} -> {(connected ? "connected" : "disconnected")}");
-                Log.Info($"{entry.Name} {(connected ? "connected" : "disconnected")}");
             }
             anyConnected |= connected && Accepted(entry);
         }
@@ -207,7 +228,6 @@ public sealed class PresenceMonitor : IAsyncDisposable
     {
         var identity = HidGate.Probe(entry.Id);
         entry.Verified = identity.Kind;
-        entry.Why = identity.Detail();
 
         if (HidGate.Satisfies(_cfg.RequiredHidKind, identity))
         {
@@ -222,6 +242,7 @@ public sealed class PresenceMonitor : IAsyncDisposable
 
     bool Accepted(Entry entry)
     {
+        if (!_checkHid) return true;
         if (entry.Verified is not { } kind) return false;
         return HidGate.Satisfies(_cfg.RequiredHidKind, kind);
     }
@@ -241,7 +262,6 @@ public sealed class PresenceMonitor : IAsyncDisposable
         {
             if (anyConnected)
             {
-                _lastRawConnectedTick = nowTick;
                 if (!_rawConnected)
                 {
                     _rawConnected = true;
@@ -259,9 +279,10 @@ public sealed class PresenceMonitor : IAsyncDisposable
             }
             else
             {
+                if (_rawConnected) _disconnectedTick = nowTick;
                 _rawConnected = false;
 
-                if (_present && nowTick - _lastRawConnectedTick >= _cfg.GraceSeconds * 1000L)
+                if (_present && nowTick - _disconnectedTick >= _cfg.GraceSeconds * 1000L)
                 {
                     _present = false;
                     raise = true;
@@ -272,10 +293,8 @@ public sealed class PresenceMonitor : IAsyncDisposable
 
         if (raise)
         {
-            Log.Info($"presence -> {(value ? "PRESENT" : "ABSENT")}");
-
             // Subscriber code (the tray, mainly) runs here, on the polling thread. A throwing handler
-            // would otherwise propagate out of PollAsync - historically straight into the loop, which
+            // would otherwise propagate out of Poll - historically straight into the loop, which
             // then stopped for good.
             try { PresenceChanged?.Invoke(value); }
             catch (Exception ex) { Log.Warn($"presence handler failed: {ex.GetType().Name}: {ex.Message}"); }
@@ -292,18 +311,45 @@ public sealed class PresenceMonitor : IAsyncDisposable
         catch (Exception ex) { Log.Warn($"device event handler failed: {ex.GetType().Name}: {ex.Message}"); }
     }
 
-    async Task OpenAsync(Entry entry, long nowTick)
+    void Close(Entry entry)
+    {
+        if (entry.Ble is { } ble)
+        {
+            entry.Ble = null;
+            try { ble.ConnectionStatusChanged -= OnBleChanged; } catch { }
+            try { ble.Dispose(); } catch { }
+        }
+        if (entry.Classic is { } classic)
+        {
+            entry.Classic = null;
+            try { classic.ConnectionStatusChanged -= OnClassicChanged; } catch { }
+            try { classic.Dispose(); } catch { }
+        }
+    }
+
+    Task OpenAsync(Entry entry, long nowTick)
+    {
+        var open = OpenDeviceAsync(entry, nowTick);
+        if (!open.IsCompleted)
+            _ = open.ContinueWith(_ => Wake(), CancellationToken.None,
+                                  TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        return open;
+    }
+
+    async Task OpenDeviceAsync(Entry entry, long nowTick)
     {
         string? failure = null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(8));
         try
         {
             if (entry.Kind != "Classic")
             {
-                var ble = await BluetoothLEDevice.FromIdAsync(entry.Id);
+                var ble = await BluetoothLEDevice.FromIdAsync(entry.Id).AsTask(timeout.Token).ConfigureAwait(false);
                 if (ble is not null)
                 {
-                    ble.ConnectionStatusChanged += (_, _) => _ = PollAsync();
                     entry.Ble = ble;
+                    ble.ConnectionStatusChanged += OnBleChanged;
                     entry.Kind = "BLE";
                     OpenSucceeded(entry);
                     return;
@@ -313,11 +359,11 @@ public sealed class PresenceMonitor : IAsyncDisposable
 
             if (failure is null)
             {
-                var classic = await BluetoothDevice.FromIdAsync(entry.Id);
+                var classic = await BluetoothDevice.FromIdAsync(entry.Id).AsTask(timeout.Token).ConfigureAwait(false);
                 if (classic is not null)
                 {
-                    classic.ConnectionStatusChanged += (_, _) => _ = PollAsync();
                     entry.Classic = classic;
+                    classic.ConnectionStatusChanged += OnClassicChanged;
                     entry.Kind = "Classic";
                     OpenSucceeded(entry);
                     return;
@@ -327,6 +373,8 @@ public sealed class PresenceMonitor : IAsyncDisposable
         }
         catch (Exception ex)
         {
+            Close(entry);
+            if (_cts.IsCancellationRequested) return;
             failure = ex.Message;
         }
 
@@ -364,14 +412,12 @@ public sealed class PresenceMonitor : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _cts.CancelAsync();
-        if (_loop is not null)
-        {
-            try { await _loop.WaitAsync(TimeSpan.FromSeconds(3)); } catch { }
-        }
+        if (_loop is not null) await _loop.ConfigureAwait(false);
         foreach (var entry in _entries)
         {
-            entry.Ble?.Dispose();
-            entry.Classic?.Dispose();
+            entry.Subscription?.Dispose();
+            if (entry.Opening is not null) await entry.Opening.ConfigureAwait(false);
+            Close(entry);
         }
         _cts.Dispose();
     }

@@ -1,5 +1,3 @@
-using System.Drawing.Drawing2D;
-using System.Runtime.InteropServices;
 using Btwu.Core;
 
 namespace Btwu.Agent;
@@ -13,9 +11,6 @@ namespace Btwu.Agent;
 /// </summary>
 static class TrayApp
 {
-    [DllImport("user32.dll", SetLastError = true)]
-    static extern bool DestroyIcon(IntPtr handle);
-
     /// <summary>
     /// Runs the message loop, and the engine inside it. Deliberately synchronous: see the comment
     /// on the startup ordering below.
@@ -56,7 +51,8 @@ static class TrayApp
         readonly System.Windows.Forms.Timer _recheck = new() { Interval = 30_000 };
 
         Icon? _currentIcon;
-        Color? _lastColour;
+        UnlockStatus? _lastIcon;
+        FileSystemWatcher? _switches;
         string _lastTooltip = "";
         string _lastStatus = "";
         bool _started;
@@ -94,13 +90,13 @@ static class TrayApp
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(exitItem);
 
+            SetIcon(UnlockStatus.Waiting);
             _icon.Visible = true;
             _icon.ContextMenuStrip = menu;
-            _icon.Text = "Btwu";
+            _icon.Text = "KineWinUnlock";
             _icon.DoubleClick += (_, _) => OpenPanel();
 
             _agent.Changed += () => Post(Refresh);
-            _agent.Monitor.DeviceEvent += e => Log.Info(e);
 
             // Presence transitions cover the interesting changes, but the registered / credential /
             // pause state can also be changed from the CLI while the tray is running. A slow tick is
@@ -134,7 +130,24 @@ static class TrayApp
             });
 
             _recheck.Start();
+            // Refresh immediately when another process changes the pause switch.
+            try
+            {
+                _switches = new FileSystemWatcher(Paths.DataDir)
+                {
+                    NotifyFilter = NotifyFilters.FileName | NotifyFilters.LastWrite
+                };
+                _switches.Filters.Add(Path.GetFileName(Paths.DisableCpFile));
+                _switches.Filters.Add(Path.GetFileName(Paths.PauseFile));
+                _switches.Created += SwitchChanged;
+                _switches.Deleted += SwitchChanged;
+                _switches.Changed += SwitchChanged;
+                _switches.EnableRaisingEvents = true;
+            }
+            catch (Exception ex) { Log.Warn($"status watcher: {ex.Message}"); }
         }
+
+        void SwitchChanged(object sender, FileSystemEventArgs args) => Post(Refresh);
 
         void AfterStart()
         {
@@ -143,7 +156,7 @@ static class TrayApp
             if (!Registration.IsRegistered)
                 ShowBalloon("凭据提供程序尚未注册", "免密解锁不会生效。打开管理面板，点「安装」。", ToolTipIcon.Warning);
             else if (!CredentialStore.Exists)
-                ShowBalloon("还没有录入口令", "打开管理面板，在「账户口令」里录入一次。", ToolTipIcon.Warning);
+                ShowBalloon("未录入口令", "打开管理面板，在「账户口令」里录入一次。", ToolTipIcon.Warning);
 
             Log.Info($"tray started (apartment={Thread.CurrentThread.GetApartmentState()})");
         }
@@ -151,6 +164,7 @@ static class TrayApp
         /// <summary>Called after the message loop has returned.</summary>
         public void Shutdown()
         {
+            _switches?.Dispose();
             _recheck.Stop();
             _recheck.Dispose();
 
@@ -213,19 +227,22 @@ static class TrayApp
         /// </summary>
         void Refresh()
         {
-            var present = _agent.Present;
+            var disabled = File.Exists(Paths.DisableCpFile);
             var registered = Registration.IsRegistered;
-            var hasCredential = CredentialStore.Exists;
-
-            // Same one-liner as the panel's banner, on purpose: the tray and the window must not
-            // disagree about whether password-free unlocking is available right now.
-            var paused = File.Exists(Paths.DisableCpFile);
-
-            var state = !registered ? "凭据提供程序未注册 —— 免密不可用"
-                : !hasCredential ? "还没有录入口令 —— 免密不可用"
-                : paused ? "已暂停 —— 免密不可用"
-                : present ? "已连接 —— 免密可用"
-                : "未连接 —— 免密不可用";
+            var credential = CredentialStore.Exists;
+            var status = StatusView.Read(_cfg, true, registered, credential, disabled);
+            if (!_agent.Present && status is UnlockStatus.Ready or UnlockStatus.Free)
+                status = UnlockStatus.Waiting;
+            var state = status switch
+            {
+                UnlockStatus.Ready => "已解锁",
+                UnlockStatus.Free => "无锁",
+                UnlockStatus.Waiting => "未解锁",
+                UnlockStatus.Paused => "已暂停",
+                _ when !registered => "登录组件未注册",
+                _ when !credential => "未录入口令",
+                _ => "状态异常",
+            };
 
             if (state != _lastStatus)
             {
@@ -233,10 +250,10 @@ static class TrayApp
                 _lastStatus = state;
             }
 
-            var toggle = paused ? "启用" : "暂停";
+            var toggle = disabled ? "启用" : "暂停";
             if (toggle != _toggleItem.Text) _toggleItem.Text = toggle;
 
-            var tip = $"btwu — {state}\n触发设备: {string.Join(", ", _cfg.Triggers.Select(t => t.Name))}";
+            var tip = $"KineWinUnlock · {state}";
             if (tip.Length > 127) tip = tip[..124] + "...";
             if (tip != _lastTooltip)
             {
@@ -244,19 +261,7 @@ static class TrayApp
                 _lastTooltip = tip;
             }
 
-            var colour = !registered || !hasCredential ? Color.FromArgb(191, 135, 0)
-                : paused ? Color.FromArgb(120, 120, 120)
-                : present ? Color.FromArgb(35, 145, 70)
-                : Color.FromArgb(150, 60, 60);
-
-            if (_lastColour != colour)
-            {
-                var icon = MakeIcon(colour);
-                _icon.Icon = icon;
-                _currentIcon?.Dispose();
-                _currentIcon = icon;
-                _lastColour = colour;
-            }
+            SetIcon(status);
         }
 
         void ShowBalloon(string title, string text, ToolTipIcon icon) =>
@@ -294,29 +299,14 @@ static class TrayApp
             }
         }
 
-        static Icon MakeIcon(Color colour)
+        void SetIcon(UnlockStatus status)
         {
-            using var bitmap = new Bitmap(16, 16);
-            using (var graphics = Graphics.FromImage(bitmap))
-            {
-                graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                graphics.Clear(Color.Transparent);
-                using var fill = new SolidBrush(colour);
-                graphics.FillEllipse(fill, 1, 1, 13, 13);
-                using var outline = new Pen(Color.FromArgb(150, 0, 0, 0));
-                graphics.DrawEllipse(outline, 1, 1, 13, 13);
-            }
-
-            var handle = bitmap.GetHicon();
-            try
-            {
-                using var fromHandle = Icon.FromHandle(handle);
-                return (Icon)fromHandle.Clone();
-            }
-            finally
-            {
-                DestroyIcon(handle);
-            }
+            if (_lastIcon == status) return;
+            var icon = StatusView.TrayIcon(status);
+            _icon.Icon = icon;
+            _currentIcon?.Dispose();
+            _currentIcon = icon;
+            _lastIcon = status;
         }
     }
 }

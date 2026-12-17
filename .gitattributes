@@ -16,6 +16,7 @@
 *.json text eol=lf
 *.yml  text eol=lf
 
+*.ico  binary
 *.png  binary
 *.jpg  binary
 *.dll  binary

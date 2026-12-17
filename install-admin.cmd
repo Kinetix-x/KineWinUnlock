@@ -1,6 +1,6 @@
 @echo off
 rem ===========================================================================
-rem  Btwu - install launcher.
+rem  KineWinUnlock - install launcher.
 rem
 rem  Asks for elevation (UAC), then runs scripts\install.ps1 in the elevated
 rem  window.  The elevated window is started with -NoExit, so its output stays

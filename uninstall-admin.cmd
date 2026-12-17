@@ -1,6 +1,6 @@
 @echo off
 rem ===========================================================================
-rem  Btwu - uninstall / rollback launcher.
+rem  KineWinUnlock - uninstall / rollback launcher.
 rem
 rem  Asks for elevation (UAC), then runs scripts\uninstall.ps1 in the elevated
 rem  window.  The elevated window is started with -NoExit, so its output stays

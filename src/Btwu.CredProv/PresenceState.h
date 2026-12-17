@@ -46,13 +46,14 @@ namespace Btwu
     // The agent re-stamps this on a keepalive while the trigger device is present, and immediately on
     // every real transition. Anything older than this means the agent is gone or hung, and the
     // presence claim can no longer be trusted. Keep it a comfortable multiple of the agent's
-    // HeartbeatMilliseconds (5000 by default) - three missed beats is the intended margin.
+    // HeartbeatMilliseconds (7000 by default), leaving room for one missed heartbeat.
     constexpr long long kMaxAgeTicks = 15LL * kTicksPerSecond;
 
     struct Presence
     {
         // A trigger device is connected right now - see the file-format note at the top of this file.
         bool Present = false;
+        bool OneClick = false;
         long long SinceTicks = 0;
         long long HeartbeatTicks = 0;
         long long SuppressUntilTicks = 0;
@@ -86,6 +87,7 @@ namespace Btwu
     inline std::wstring PauseFilePath() { return DataDirectory() + L"\\pause.until"; }
     inline std::wstring UnlockCooldownFilePath() { return DataDirectory() + L"\\unlocked.until"; }
     inline std::wstring DisableFilePath() { return DataDirectory() + L"\\disable.cp"; }
+    inline std::wstring OneClickFilePath() { return DataDirectory() + L"\\oneclick.sid"; }
     inline std::wstring AutoSubmitFilePath() { return DataDirectory() + L"\\autosubmit"; }
 
     // ------------------------------------------------------------------------------ kill switches
@@ -145,7 +147,7 @@ namespace Btwu
     // Conservative mode (default):
     //   the credential is offered as the *default tile* (pdwDefault = 0) but NOT as an auto-logon
     //   (pbAutoLogonWithDefault = FALSE). The lock screen renders exactly as it always does - user
-    //   tile, PIN, password box, fingerprint - and the user presses Enter (or clicks 解锁) to have the
+    //   tile, PIN, password box, fingerprint - and the user presses a character key or Enter to have the
     //   stored password submitted. Nothing about our provider is announced to LogonUI before the user
     //   acts, so a credential that could not be completed can never leave the screen without UI.
     //
@@ -219,12 +221,18 @@ namespace Btwu
         CloseHandle(file);
         if (!ok || read == 0) return presence;
 
+        if (read < 7 || buffer[5] != ' ') return presence;
+        presence.OneClick = memcmp(buffer, "BTWUM", 5) == 0;
+        if (!presence.OneClick && memcmp(buffer, "BTWU1", 5) != 0) return presence;
+
         int present = 0, autoUnlock = 1, unlockWindow = 0;
         long long since = 0, heartbeat = 0, suppressUntil = 0;
-        const int parsed = sscanf_s(buffer, "BTWU1 %d %lld %lld %lld %d %d",
+        const int parsed = sscanf_s(buffer + 6, "%d %lld %lld %lld %d %d",
                                     &present, &since, &heartbeat, &suppressUntil, &autoUnlock, &unlockWindow);
-        if (parsed < 4) return presence;
+        if (parsed != 6 || (autoUnlock != 0 && autoUnlock != 1) || unlockWindow < 0 || suppressUntil < 0)
+            return presence;
 
+        if (presence.OneClick && (present != 0 || unlockWindow != 0)) return presence;
         presence.Present = present == 1;
         presence.SinceTicks = since;
         presence.HeartbeatTicks = heartbeat;
@@ -235,12 +243,37 @@ namespace Btwu
         return presence;
     }
 
+    // The device-free option is scoped to the enrolled local console account.
+    // The file carries no credential. An empty trigger list is never sufficient.
+    inline bool OneClickMatches(const std::wstring& sid)
+    {
+        DWORD session = 0;
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &session) ||
+            session != WTSGetActiveConsoleSessionId() || session == 0) return false;
+
+        HANDLE file = CreateFileW(OneClickFilePath().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return false;
+        char data[256]{};
+        DWORD read = 0;
+        BOOL ok = ReadFile(file, data, sizeof(data), &read, nullptr);
+        CloseHandle(file);
+        if (!ok || !read || read != sid.size()) return false;
+        for (DWORD i = 0; i < read; ++i)
+            if (data[i] != sid[i]) return false;
+        return true;
+    }
+
     // The single decision the whole product rests on.
     inline bool ShouldUnlock(const Presence& presence)
     {
-        if (!presence.Valid || !presence.Present || !presence.AutoUnlock) return false;
+        if (!presence.Valid || !presence.AutoUnlock || (!presence.Present && !presence.OneClick)) return false;
+        const bool optedIn = GetFileAttributesW(OneClickFilePath().c_str()) != INVALID_FILE_ATTRIBUTES;
+        if (presence.OneClick != optedIn || (presence.OneClick && presence.Present)) return false;
 
         const long long now = NowDotNetTicks();
+        if (presence.SinceTicks <= 0 || presence.SinceTicks > presence.HeartbeatTicks ||
+            presence.HeartbeatTicks > now) return false;
         if (now - presence.HeartbeatTicks > kMaxAgeTicks) return false;   // agent gone or hung
         if (now < presence.SuppressUntilTicks) return false;             // paused, or a previous attempt failed
         if (IsPaused()) return false;                                    // same pause, read directly from disk

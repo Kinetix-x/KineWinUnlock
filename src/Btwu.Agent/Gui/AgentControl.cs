@@ -25,12 +25,12 @@ static class AgentControl
 
     public static (bool ok, string message) Start() =>
         Run("run") == 0
-            ? (true, "已启动后台 agent（计划任务已运行）")
+            ? (true, "已启动后台")
             : (false, $"没能启动计划任务 {TaskName}。它可能还没安装——先跑一次「安装」。");
 
     public static (bool ok, string message) Stop() =>
         Run("end") == 0
-            ? (true, "已结束后台 agent")
+            ? (true, "已结束后台")
             : (false, $"没能结束计划任务 {TaskName}（可能本来就没在跑）。");
 
     /// <summary>
@@ -41,15 +41,14 @@ static class AgentControl
     public static (bool ok, string message) Restart()
     {
         if (!Exists)
-            return (false, $"计划任务 {TaskName} 不存在。用「安装」装上它，"
-                + "或者手动在管理员 PowerShell 里启动 btwu tray。");
+            return (false, "未安装后台任务。");
 
         var stopped = Run("end") == 0;
         Thread.Sleep(600);
         var started = Run("run") == 0;
 
         return started
-            ? (true, stopped ? "已重启后台 agent" : "已启动后台 agent（原先没在跑）")
+            ? (true, stopped ? "已重启后台" : "已启动后台")
             : (false, $"结束成功但重新启动失败。手动试： schtasks /Run /TN {TaskName}");
     }
 

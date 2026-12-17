@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <!-- Exercise the real agent and publication loop, with a deterministic radio. -->
+  <ItemGroup>
+    <Compile Include="../../src/Btwu.Agent/PresenceAgent.cs" />
+    <Compile Include="../../src/Btwu.Core/Presence*.cs" />
+    <Compile Include="../../src/Btwu.Core/AppConfig.cs" />
+    <Compile Include="../../src/Btwu.Core/Paths.cs" />
+    <Compile Include="../../src/Btwu.Core/Log.cs" />
+    <Compile Include="../../src/Btwu.Core/DeviceIdentity.cs" />
+    <Compile Include="../../src/Btwu.Core/DeviceNodes.cs" />
+  </ItemGroup>
+</Project>

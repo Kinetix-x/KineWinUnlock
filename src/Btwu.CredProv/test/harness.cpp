@@ -30,6 +30,8 @@
 #include <wincrypt.h>
 #include <dpapi.h>
 #include <shlwapi.h>
+#include <shlguid.h>
+#pragma comment(lib, "gdi32.lib")
 
 #include <cstdio>
 #include <string>
@@ -81,7 +83,7 @@ static void Section(const char* name)
 
 static std::wstring g_scratch;
 
-static bool WritePresence(bool present, long long suppressionSeconds)
+static bool WritePresence(bool present, long long suppressionSeconds, bool oneClick = false)
 {
     const std::wstring dir = g_scratch + L"\\BtwuUnlock";
     CreateDirectoryW(g_scratch.c_str(), nullptr);
@@ -95,7 +97,8 @@ static bool WritePresence(bool present, long long suppressionSeconds)
     const long long now = static_cast<long long>(value.QuadPart) + 504911232000000000LL;
 
     char text[256]{};
-    sprintf_s(text, "BTWU1 %d %lld %lld %lld 1 0\n", present ? 1 : 0, present ? now : 0, now,
+    sprintf_s(text, "%s %d %lld %lld %lld 1 0\n", oneClick ? "BTWUM" : "BTWU1",
+              present ? 1 : 0, (present || oneClick) ? now : 0, now,
               suppressionSeconds > 0 ? now + suppressionSeconds * 10000000LL : 0);
 
     const std::wstring path = dir + L"\\presence.dat";
@@ -212,7 +215,7 @@ static std::wstring LocalTimeFromDotNetTicks(long long ticks)
 static const char* VerdictReason(const Btwu::Presence& presence)
 {
     if (!presence.Valid) return "state file missing or unparsable -> fail closed";
-    if (!presence.Present) return "trigger device not present";
+    if (!presence.Present && !presence.OneClick) return "trigger device not present";
     if (!presence.AutoUnlock) return "autoUnlock=0 in the published state";
 
     const long long now = Btwu::NowDotNetTicks();
@@ -221,7 +224,7 @@ static const char* VerdictReason(const Btwu::Presence& presence)
     if (presence.UnlockWindowSeconds > 0 &&
         now - presence.SinceTicks > static_cast<long long>(presence.UnlockWindowSeconds) * Btwu::kTicksPerSecond)
         return "present for longer than the unlock window";
-    return "would auto-unlock";
+    return presence.OneClick ? "manual mode requires local SID and confirmation" : "device mode";
 }
 
 // Drives the real DLL against the real data directory. Read only.
@@ -240,7 +243,7 @@ static int ReportLive(ICredentialProvider* provider)
            GetFileAttributesW(Btwu::DisableFilePath().c_str()) != INVALID_FILE_ATTRIBUTES ? "PRESENT - provider off" : "absent");
     printf("  autosubmit marker : %s\n",
            Btwu::AutoSubmitUnlock() ? "present - LogonUI submits on its own"
-                                    : "absent - default tile, the user presses Enter");
+                                    : "absent - default tile, the user presses a character key or Enter");
 
     // The identity check, reported before the provider is asked anything, because it decides whether a
     // credential can be offered at all. `btwu enroll` writes the SID; the lock screen needs it to be
@@ -278,6 +281,7 @@ static int ReportLive(ICredentialProvider* provider)
     {
         const long long ageTicks = Btwu::NowDotNetTicks() - presence.HeartbeatTicks;
         printf("  Present           : %d\n", presence.Present ? 1 : 0);
+        printf("  Manual            : %d\n", presence.OneClick ? 1 : 0);
         printf("  Since             : %ls\n", LocalTimeFromDotNetTicks(presence.SinceTicks).c_str());
         printf("  Heartbeat         : %ls  (%.1f s ago, stale after %.0f s)\n",
                LocalTimeFromDotNetTicks(presence.HeartbeatTicks).c_str(),
@@ -288,7 +292,10 @@ static int ReportLive(ICredentialProvider* provider)
         printf("  UnlockWindow      : %d s (0 = unlock whenever present)\n", presence.UnlockWindowSeconds);
     }
 
-    const bool unlock = Btwu::ShouldUnlock(presence);
+    std::wstring localSid;
+    const bool unlock = Btwu::ShouldUnlock(presence) && !Btwu::IsDisabled() &&
+        (!presence.OneClick || (Btwu::SessionUserSid(localSid) && Btwu::OneClickMatches(localSid)));
+    const bool automatic = !presence.OneClick && Btwu::AutoSubmitUnlock();
     printf("  ShouldUnlock      : %s   -- %s\n", unlock ? "TRUE" : "FALSE", VerdictReason(presence));
 
     // Ask the DLL the same question LogonUI asks - under BOTH scenarios, because since Windows 10
@@ -346,8 +353,8 @@ static int ReportLive(ICredentialProvider* provider)
     Check((count == 1) == unlock,
           "classic answer matches Btwu::ShouldUnlock (unlock=%s, count=%u)",
           unlock ? "TRUE" : "FALSE", count);
-    Check(count != 1 || (autoLogon == TRUE) == Btwu::AutoSubmitUnlock(),
-          "pbAutoLogonWithDefault is the autosubmit marker, not an accident (autoLogon=%d, marker=%s)",
+    Check(count != 1 || (autoLogon == TRUE) == automatic,
+          "pbAutoLogonWithDefault matches the configured mode (autoLogon=%d, marker=%s)",
           autoLogon, Btwu::AutoSubmitUnlock() ? "present" : "absent");
     Check(mergedHr == hr && mergedCount == count,
           "both scenarios answer identically (classic count=%u, merged count=%u)", count, mergedCount);
@@ -358,14 +365,39 @@ static int ReportLive(ICredentialProvider* provider)
     printf("\n%d passed, %d failed\n", g_passed, g_failed);
     if (!unlock)
         printf("\nLIVE VERDICT: nothing is offered - the lock screen is exactly as Windows made it.\n");
-    else if (Btwu::AutoSubmitUnlock())
+    else if (automatic)
         printf("\nLIVE VERDICT: the lock screen would unlock by itself at this moment.\n");
     else
         printf("\nLIVE VERDICT: the lock screen would show every normal tile, plus ours as the selected\n"
-               "              one - pressing Enter (or clicking 解锁) unlocks with no password.\n");
+               "              one - pressing a character key or Enter (or clicking the arrow) unlocks with no password.\n");
 
     return g_failed == 0 ? 0 : 1;
 }
+
+// Simulate LogonUI's asynchronous request to re-enumerate. Static lifetime:
+// the directory watcher may release its marshalled callback after our tests.
+class TestEvents final : public ICredentialProviderEvents
+{
+public:
+    LONG Calls = 0;
+    IFACEMETHODIMP QueryInterface(REFIID iid, void** result) override
+    {
+        *result = nullptr;
+        if (iid != IID_IUnknown && iid != IID_ICredentialProviderEvents) return E_NOINTERFACE;
+        *result = static_cast<ICredentialProviderEvents*>(this);
+        AddRef();
+        return S_OK;
+    }
+    IFACEMETHODIMP_(ULONG) AddRef() override { return 2; }
+    IFACEMETHODIMP_(ULONG) Release() override { return 1; }
+    IFACEMETHODIMP CredentialsChanged(UINT_PTR context) override
+    {
+        if (context != 42) return E_INVALIDARG;
+        InterlockedIncrement(&Calls);
+        return S_OK;
+    }
+};
+static TestEvents events;
 
 int wmain(int argc, wchar_t** argv)
 {
@@ -395,8 +427,8 @@ int wmain(int argc, wchar_t** argv)
 
         // Btwu::DataDirectory() resolves %ProgramData%\Btwu at every call, so redirecting the variable
         // here is enough to keep the real state out of reach.
-        SetEnvironmentVariableW(L"ProgramData", g_scratch.c_str());
-        CreateDirectoryW(g_scratch.c_str(), nullptr);
+        if (!CreateDirectoryW(g_scratch.c_str(), nullptr) ||
+            !SetEnvironmentVariableW(L"ProgramData", g_scratch.c_str())) return 1;
         printf("scratch ProgramData = %ls\n", g_scratch.c_str());
         printf("this process' user SID   = %ls\n", sessionSid.c_str());
 
@@ -608,6 +640,7 @@ int wmain(int argc, wchar_t** argv)
               "with the marker removed -> count=%u autoLogon=%d (want 1 / FALSE)", count, autoLogon);
     }
 
+    Check(provider->Advise(&events, 42) == S_OK, "provider accepts LogonUI callbacks");
     ICredentialProviderCredential* credential = nullptr;
     hr = provider->GetCredentialAt(0, &credential);
     Check(SUCCEEDED(hr) && credential != nullptr, "GetCredentialAt(0) -> 0x%08X", hr);
@@ -618,6 +651,7 @@ int wmain(int argc, wchar_t** argv)
         DWORD fieldCount = 0;
         provider->GetFieldDescriptorCount(&fieldCount);
         Check(fieldCount == 4, "GetFieldDescriptorCount -> %u (want 4)", fieldCount);
+        DWORD entry = MAXDWORD, logo = MAXDWORD, label = MAXDWORD;
 
         // A tile whose fields are all un-editable cannot take keyboard focus, and LogonUI's Enter key
         // has nowhere to go - which turns the submit button (drawn as the right-arrow) into the only
@@ -633,6 +667,15 @@ int wmain(int argc, wchar_t** argv)
                     continue;
 
                 if (descriptor->cpft == CPFT_SUBMIT_BUTTON) submitButtons++;
+                if (descriptor->cpft == CPFT_EDIT_TEXT)
+                {
+                    entry = index;
+                    Check(descriptor->pszLabel && !wcscmp(descriptor->pszLabel, L"Kine_Unlocked"),
+                          "one concise placeholder");
+                }
+                if (descriptor->cpft == CPFT_TILE_IMAGE &&
+                    descriptor->guidFieldType == CPFG_CREDENTIAL_PROVIDER_LOGO) logo = index;
+                if (descriptor->guidFieldType == CPFG_CREDENTIAL_PROVIDER_LABEL) label = index;
                 const bool editable = descriptor->cpft == CPFT_EDIT_TEXT ||
                                       descriptor->cpft == CPFT_PASSWORD_TEXT;
 
@@ -674,6 +717,86 @@ int wmain(int argc, wchar_t** argv)
         {
             Check(false, "credential does not expose ICredentialProviderCredential2");
         }
+
+        Section("sign-in options");
+        PWSTR name = nullptr;
+        Check(SUCCEEDED(credential->GetStringValue(label, &name)) && name && !wcscmp(name, L"Kine_Unlocked"),
+              "ready tile name");
+        CoTaskMemFree(name);
+        HBITMAP bitmap = nullptr;
+        BITMAP info{};
+        Check(label < fieldCount && logo < fieldCount, "provider label and logo GUIDs");
+        Check(SUCCEEDED(credential->GetBitmapValue(logo, &bitmap)) && bitmap &&
+              GetObjectW(bitmap, sizeof(info), &info) && info.bmBitsPixel == 32 &&
+              info.bmWidth == 48 && info.bmHeight == 48, "48x48 BGRA logo");
+        if (bitmap)
+        {
+            auto pixels = static_cast<const DWORD*>(info.bmBits);
+            if (pixels && info.bmWidth == 48 && info.bmHeight == 48)
+            {
+                auto white = [&](int x, int y) { return pixels[y * 48 + x] == 0xffffffff; };
+                Check(pixels[0] == 0x007a7a7a && white(24, 32) && white(9, 32) &&
+                      white(39, 32) && white(24, 43), "transparent corner, white lock body and keyhole");
+                Check(white(24, 4) && white(14, 18) && white(33, 14) &&
+                      !(pixels[18 * 48 + 33] >> 24) && !(pixels[14 * 48 + 24] >> 24),
+                      "shackle attached on left and open on right");
+            }
+            else Check(false, "accessible logo pixels");
+            DeleteObject(bitmap);
+        }
+
+        Section("one-shot key submission");
+        credential->SetStringValue(entry, L"x");
+        BOOL immediate = TRUE;
+        credential->SetSelected(&immediate);
+        credential->SetStringValue(entry, L"");
+        Check(!immediate && !events.Calls, "no action before selection or on empty updates");
+        credential->SetStringValue(entry, L" ");
+        credential->SetStringValue(entry, L"  ");
+        Check(events.Calls == 1, "space requests a single refresh, repeated input coalesces");
+
+        // LogonUI can tear down the old tile before it asks for the new one.
+        credential->SetDeselected();
+        credential->UnAdvise();
+        credential->Release();
+        credential = nullptr;
+        provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+        Check(count == 1 && autoLogon, "key survives retiring the old tile");
+        provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+        Check(count == 1 && autoLogon, "repeated count before GetCredentialAt keeps the same request");
+        hr = provider->GetCredentialAt(0, &credential);
+        if (FAILED(hr) || !credential) return 1;
+        immediate = FALSE;
+        credential->SetSelected(&immediate);
+        Check(immediate, "replacement tile also requests immediate submission on selection");
+
+        CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE keyResponse{};
+        CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION keyData{};
+        hr = credential->GetSerialization(&keyResponse, &keyData, nullptr, nullptr);
+        Check(SUCCEEDED(hr) && keyResponse == CPGSR_RETURN_CREDENTIAL_FINISHED && keyData.rgbSerialization,
+              "replacement tile hands a credential to LogonUI");
+        CoTaskMemFree(keyData.rgbSerialization);
+        credential->Release();
+        credential = nullptr;
+        provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+        Check(count == 1 && !autoLogon, "next enumeration is manual after submission");
+        if (FAILED(provider->GetCredentialAt(0, &credential)) || !credential) return 1;
+        credential->SetSelected(&immediate);
+        credential->SetDeselected();
+        credential->SetStringValue(entry, L"9");
+        Check(events.Calls == 1 && !immediate, "deselected tile cannot initiate a new request");
+        credential->SetSelected(&immediate);
+        credential->SetStringValue(entry, L"a");
+        provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+        Check(events.Calls == 2 && autoLogon, "a letter also requests submission");
+        Sleep(1650);
+        ICredentialProviderCredential* expired = nullptr;
+        hr = provider->GetCredentialAt(0, &expired);
+        Check(FAILED(hr) && !expired, "expired key cannot transfer to a tile");
+        if (expired) expired->Release();
+        provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+        Check(count == 1 && !autoLogon, "expired confirmation no longer requests submission");
+        provider->UnAdvise();
 
         Section("serialization");
         CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE response = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
@@ -816,12 +939,7 @@ int wmain(int argc, wchar_t** argv)
             provider->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0);
         }
 
-        // Presence is judged once - when the lock screen appears - and not again while the user is
-        // submitting. A keyboard that dozes off between the two must not silently cancel an unlock the
-        // user just asked for; the emergency switches are all that is re-read. This section exists so
-        // that "let us re-check presence at submission, it is safer" cannot be reintroduced without
-        // deliberately deleting a test that explains why it is not.
-        Section("the presence decision is taken at enumeration, not at submission");
+        Section("a stale tile may never submit after disconnection");
         {
             DeleteFileW(Btwu::AutoSubmitFilePath().c_str());
 
@@ -837,14 +955,26 @@ int wmain(int argc, wchar_t** argv)
             WritePresence(false, 0);
             if (dozing != nullptr)
             {
+                PWSTR locked = nullptr;
+                Check(SUCCEEDED(dozing->GetStringValue(label, &locked)) && locked &&
+                      !wcscmp(locked, L"Kine_Locked"), "revoked tile reports Kine_Locked");
+                CoTaskMemFree(locked);
                 CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE dozeResponse = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
                 CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION dozeSerialization{};
                 hr = dozing->GetSerialization(&dozeResponse, &dozeSerialization, &statusText, &icon);
-                Check(SUCCEEDED(hr) && dozeResponse == CPGSR_RETURN_CREDENTIAL_FINISHED,
-                      "the unlock the user asked for still happens (hr=0x%08X response=%d)",
+                Check(SUCCEEDED(hr) && dozeResponse == CPGSR_NO_CREDENTIAL_NOT_FINISHED &&
+                      !dozeSerialization.rgbSerialization,
+                      "a disconnected tile returns no credential (hr=0x%08X response=%d)",
                       static_cast<unsigned>(hr), dozeResponse);
                 if (dozeSerialization.rgbSerialization != nullptr)
                     CoTaskMemFree(dozeSerialization.rgbSerialization);
+                Sleep(25);
+                WritePresence(true, 0);
+                hr = dozing->GetSerialization(&dozeResponse, &dozeSerialization, &statusText, &icon);
+                Check(SUCCEEDED(hr) && !dozeSerialization.rgbSerialization &&
+                      dozeResponse == CPGSR_NO_CREDENTIAL_NOT_FINISHED,
+                      "reconnection cannot revive an old tile");
+                WritePresence(false, 0);
                 dozing->Release();
             }
 
@@ -855,6 +985,119 @@ int wmain(int argc, wchar_t** argv)
 
             WritePresence(true, 0);
         }
+
+        Section("pending key cannot cross connections");
+        if (signedIn)
+        {
+            provider->SetUsageScenario(CPUS_LOGON, 0);
+            provider->Advise(&events, 42);
+            provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+            ICredentialProviderCredential* firstTile = nullptr;
+            if (FAILED(provider->GetCredentialAt(0, &firstTile)) || !firstTile) return 1;
+            firstTile->SetSelected(&immediate);
+            firstTile->SetStringValue(entry, L"7");
+            firstTile->UnAdvise();
+            firstTile->Release();
+            provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+            Check(count == 1 && autoLogon, "digit on a merged lock screen requests submission");
+            WritePresence(false, 0);
+            provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+            Check(!count && !autoLogon, "disconnect revokes pending submission");
+            Sleep(25);
+            WritePresence(true, 0);
+            provider->GetCredentialCount(&count, &defaultIndex, &autoLogon);
+            Check(count == 1 && !autoLogon, "reconnection requires new confirmation");
+            provider->UnAdvise();
+            provider->SetUsageScenario(CPUS_UNLOCK_WORKSTATION, 0);
+        }
+
+        Section("manual unlock is bound to the local console, SID and explicit opt-in");
+        {
+            const auto marker = Btwu::OneClickFilePath();
+            const auto autoFile = Btwu::AutoSubmitFilePath();
+            auto writeMarker = [](const std::wstring& path, const std::wstring& value)
+            {
+                HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                       CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (f == INVALID_HANDLE_VALUE) return false;
+                std::string bytes;
+                for (auto c : value) bytes.push_back(static_cast<char>(c));
+                DWORD written = 0;
+                BOOL ok = WriteFile(f, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+                CloseHandle(f);
+                return ok && written == bytes.size();
+            };
+            auto offered = [&]()
+            {
+                return SUCCEEDED(provider->GetCredentialCount(&count, &defaultIndex, &autoLogon)) && count == 1;
+            };
+            WritePresence(false, 0, true);
+            Check(!offered(), "manual heartbeat alone cannot offer a credential");
+            Check(writeMarker(marker, L"S-1-0-0") && !offered(), "wrong opt-in SID rejected");
+            Check(writeMarker(marker, sessionSid) && writeMarker(autoFile, L""), "set explicit local opt-in and legacy marker");
+            WritePresence(true, 0);
+            Check(!offered(), "old device heartbeat rejected after mode switch");
+            WritePresence(true, 0, true);
+            Check(!offered(), "mixed device/manual heartbeat rejected");
+            WritePresence(false, 60, true);
+            Check(!offered(), "suppression blocks manual unlock");
+            WritePresence(false, 0, true);
+            DWORD session = 0;
+            bool console = ProcessIdToSessionId(GetCurrentProcessId(), &session) && session != 0 &&
+                           session == WTSGetActiveConsoleSessionId();
+            Check(offered() == console && !autoLogon, "local console only, never automatic even with legacy marker");
+            if (console)
+            {
+                provider->Advise(&events, 42);
+                ICredentialProviderCredential* tile = nullptr;
+                if (FAILED(provider->GetCredentialAt(0, &tile)) || !tile) return 1;
+                BOOL submit = TRUE;
+                Check(SUCCEEDED(tile->SetSelected(&submit)) && !submit, "selection alone cannot unlock");
+                auto packed = [&]()
+                {
+                    CREDENTIAL_PROVIDER_GET_SERIALIZATION_RESPONSE response{};
+                    CREDENTIAL_PROVIDER_CREDENTIAL_SERIALIZATION blob{};
+                    PWSTR message = nullptr;
+                    HRESULT result = tile->GetSerialization(&response, &blob, &message, &icon);
+                    bool ok = SUCCEEDED(result) && response == CPGSR_RETURN_CREDENTIAL_FINISHED && blob.rgbSerialization;
+                    if (blob.rgbSerialization) SecureZeroMemory(blob.rgbSerialization, blob.cbSerialization);
+                    CoTaskMemFree(blob.rgbSerialization);
+                    CoTaskMemFree(message);
+                    return ok;
+                };
+                Check(packed(), "click can serialize scratch credential");
+                Check(!packed(), "serialized credential cannot be reused");
+                tile->Release();
+                tile = nullptr;
+                if (!offered() || FAILED(provider->GetCredentialAt(0, &tile)) || !tile) return 1;
+                if (FAILED(tile->SetSelected(&submit)) || submit) return 1;
+                tile->SetStringValue(entry, L" ");
+                tile->Release();
+                tile = nullptr;
+                Check(offered() && autoLogon, "manual space key can request one submission");
+                if (FAILED(provider->GetCredentialAt(0, &tile)) || !tile) return 1;
+                Check(SUCCEEDED(tile->SetSelected(&submit)) && submit && packed(), "manual key can serialize scratch credential");
+                Check(offered() && !autoLogon, "manual key request consumed exactly once");
+                tile->Release();
+                tile = nullptr;
+                if (FAILED(provider->GetCredentialAt(0, &tile)) || !tile) return 1;
+                if (FAILED(tile->SetSelected(&submit)) || submit) return 1;
+                Check(DeleteFileW(marker.c_str()) && !packed(), "revocation blocks previously selected tile");
+                tile->Release();
+                provider->UnAdvise();
+            }
+            DeleteFileW(marker.c_str());
+            DeleteFileW(autoFile.c_str());
+            Check(!offered(), "manual heartbeat cannot survive revocation");
+            WritePresence(true, 0);
+        }
+
+        Section("heartbeat boundaries");
+        auto state = Btwu::ReadPresence();
+        state.HeartbeatTicks = Btwu::NowDotNetTicks() + 60 * Btwu::kTicksPerSecond;
+        Check(!Btwu::ShouldUnlock(state), "a future heartbeat is not fresh");
+        state.SinceTicks = state.HeartbeatTicks = Btwu::NowDotNetTicks() - 16 * Btwu::kTicksPerSecond;
+        Check(!Btwu::ShouldUnlock(state), "a stalled agent loses authorization");
 
         Section("a successful unlock publishes the post-unlock dwell");
         {
@@ -913,18 +1156,11 @@ int wmain(int argc, wchar_t** argv)
 
     if (!keep)
     {
-        // Best effort: the DLL may still be loaded, which is fine - the directory is in %TEMP%.
-        std::wstring command = L"cmd.exe /c rmdir /s /q \"" + g_scratch + L"\"";
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        PROCESS_INFORMATION process{};
-        if (CreateProcessW(nullptr, &command[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                           nullptr, nullptr, &startup, &process))
-        {
-            WaitForSingleObject(process.hProcess, 5000);
-            CloseHandle(process.hProcess);
-            CloseHandle(process.hThread);
-        }
+        for (const auto& path : { Btwu::PresenceFilePath(), Btwu::CredentialFilePath(),
+                                  Btwu::LogFilePath(), Btwu::UnlockCooldownFilePath(), Btwu::PauseFilePath() })
+            DeleteFileW(path.c_str());
+        RemoveDirectoryW(Btwu::DataDirectory().c_str());
+        RemoveDirectoryW(g_scratch.c_str());
     }
 
     return g_failed == 0 ? 0 : 1;

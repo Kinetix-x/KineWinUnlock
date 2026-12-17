@@ -7,12 +7,13 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <AssemblyName>btwu</AssemblyName>
+    <AssemblyName>KineWinUnlock</AssemblyName>
     <RootNamespace>Btwu.Agent</RootNamespace>
     <InvariantGlobalization>true</InvariantGlobalization>
     <!-- The tray mode shares this binary; console output is still used by every CLI command. -->
     <UseWindowsForms>true</UseWindowsForms>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\KineWinUnlock.ico</ApplicationIcon>
     <!-- This process allocates almost nothing outside startup, so a background GC thread buys no
          throughput and costs a thread plus its stack. Measured with tools\footprint\measure.ps1. -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
@@ -29,6 +30,7 @@
          (It also needs no Network access and no file path, so it still works from the lock screen's
          install directory.) -->
     <EmbeddedResource Include="Assets\alipay.jpg" />
+    <EmbeddedResource Include="Assets\*.ico" LogicalName="StatusIcons.%(Filename)%(Extension)" />
   </ItemGroup>
 
 </Project>

@@ -33,6 +33,23 @@ public static class Paths
     public static string ConfigFile => Path.Combine(DataDir, "config.json");
     public static string CredentialFile => Path.Combine(DataDir, "cred.bin");
     public static string PresenceFile => Path.Combine(DataDir, "presence.dat");
+    // Independent of the trigger list. An empty list never enables device-free unlock.
+    public static string OneClickFile => Path.Combine(DataDir, "oneclick.sid");
+    public static bool OneClick => File.Exists(OneClickFile);
+
+    public static void SetOneClick(bool enabled, string sid)
+    {
+        if (!enabled)
+        {
+            if (OneClick) File.Delete(OneClickFile);
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(sid)) throw new InvalidOperationException("无法确认当前账户。");
+        EnsureDataDir();
+        if (File.Exists(AutoSubmitFile)) File.Delete(AutoSubmitFile);
+        File.WriteAllText(OneClickFile, sid);
+    }
+
     public static string PauseFile => Path.Combine(DataDir, "pause.until");
 
     /// <summary>
@@ -59,7 +76,7 @@ public static class Paths
     /// The "submit without a keystroke" marker. Present = the provider offers its credential as an
     /// auto-logon, so LogonUI submits it the moment it enumerates and a manual Win+L bounces straight
     /// back to the desktop. Absent (the default) = the credential is only the *selected tile*, the lock
-    /// screen keeps its own UI, and the user presses Enter to submit.
+    /// screen keeps its own UI, and the user presses a character key or Enter to submit.
     ///
     /// A marker file rather than a config.json key on purpose: config.json is rewritten wholesale by
     /// `btwu enroll`, so a safety-relevant switch living there would vanish on the next re-enrol. It is

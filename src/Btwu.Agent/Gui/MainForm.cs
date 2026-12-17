@@ -12,18 +12,6 @@ namespace Btwu.Agent;
 /// only where the value beside it is not self-explanatory; everything else lives in the README and in
 /// the package's 使用说明.txt.
 ///
-/// Two deliberate omissions worth knowing about before "fixing" them:
-///
-///   * <b>No device-category gate.</b> Every paired device can be ticked, and whatever is ticked
-///     counts as presence while it is connected - a headset included. The gate still exists in the
-///     CLI (<c>btwu enroll --require-hid</c>) and <c>doctor</c> reports it; the window writes
-///     <c>Any</c> so that what you tick is what you get. The device list still shows each device's HID
-///     identity and greys out the ones that are not input devices, and the note under the list says
-///     so in one line - see <see cref="RefreshDeviceNote"/>.
-///   * <b>No unlock-mode switch, no auto-unlock / lock-on-absence toggle.</b> Those defaults (Enter
-///     mode, both on) are what the release is for; <c>config.json</c> and <c>btwu autosubmit</c> still
-///     change them, and the README says where.
-///
 /// What reads state does so through <see cref="Btwu.Core"/> in this process. What changes state that
 /// needs elevation goes through a child process (see <see cref="Host"/> and <see cref="Scripts"/>),
 /// because a process cannot raise its own token.
@@ -38,27 +26,30 @@ sealed class MainForm : Form
 {
     // ------------------------------------------------------------------- header
     Label _banner = new();
-    Label _detail = new();
 
     // ----------------------------------------------------------------- settings
-    ListView _devices = new();
-    Label _devicesNote = new();
-    Label _credentialState = new();
+    TriggerList _devices = new();
+    readonly CheckBox _oneClick = TriggerPicker.OneClickOption();
+    bool _loading;
 
     // -------------------------------------------------------------------- tools
-    Label _installState = new();
     Button _installButton = new();
+    Button _pauseButton = new();
+    Button _enrollButton = new();
+    Button _deleteButton = new();
+    static bool Installed => File.Exists(Path.Combine(Host.InstallDirectory, "KineWinUnlock.exe"))
+                          || File.Exists(Path.Combine(Host.InstallDirectory, "btwu.exe"));
 
     /// <summary>Kept for the lifetime of the window: GDI+ reads from it after the first paint.</summary>
     MemoryStream? _qrStream;
 
     ToolStripStatusLabel _statusText = new();
-    ToolStripStatusLabel _statusRights = new();
     readonly System.Windows.Forms.Timer _poll_timer = new() { Interval = 3000 };
 
     public MainForm()
     {
-        Text = "Btwu —— 蓝牙在场免密解锁";
+        Text = "KineWinUnlock";
+        Icon = StatusView.AppIcon;
 
         // Scaling is done by hand through Ui.Px, so the built-in auto-scale stays out of the way -
         // if it ever decided to fire, every number would be doubled twice.
@@ -69,7 +60,7 @@ sealed class MainForm : Form
         // Narrower than the tabbed version (which had a device list plus six pages of room to fill) and
         // tall enough that the single column fits without scrolling on a normal desktop. FitToScreen
         // clamps it on a smaller one, and the page scrolls from there.
-        Size = new Size(Ui.Px(700), Ui.Px(810));
+        Size = new Size(Ui.Px(700), Ui.Px(740));
         Font = new Font("Microsoft YaHei UI", 9f);
 
         // One page, no TabControl: the whole window is a header band and a scrolling column, with the
@@ -82,26 +73,14 @@ sealed class MainForm : Form
             Padding = Ui.Pad(12, 8, 12, 8),
             Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold),
             BackColor = SystemColors.ControlLight,
-            Text = "正在读取…",
+            Text = UnlockStatus.Attention.Header(),
         };
-        _detail = new Label
-        {
-            AutoSize = true,
-            ForeColor = SystemColors.GrayText,
-            Padding = Ui.Pad(12, 6, 12, 4),
-        };
-
-        var header = Ui.Stack();
-        Ui.Add(header, _banner);
-        Ui.Add(header, _detail);
-
         var content = Ui.Stack();
         // 顺序 = 第一次用这个工具时该做的事的顺序：先装，再选设备，再录口令。
         // 「安装」放在最上面，是为了让第一次打开的人按直觉从上往下走一遍就能用起来。
         Ui.Add(content, BuildInstallSection());
         Ui.Add(content, BuildDeviceSection());
         Ui.Add(content, BuildCredentialSection());
-        Ui.Add(content, BuildSwitchSection());
         Ui.Add(content, BuildDiagnosticsSection());
         Ui.Add(content, BuildAboutSection());
 
@@ -109,11 +88,11 @@ sealed class MainForm : Form
         host.Controls.Add(content);
 
         var errors = new StatusStrip();
-        _statusRights.Spring = true;
-        _statusRights.TextAlign = ContentAlignment.MiddleLeft;
-        _statusRights.ForeColor = SystemColors.GrayText;
+        _statusText.Spring = true;
+        _statusText.TextAlign = ContentAlignment.MiddleLeft;
         errors.Items.Add(_statusText);
-        errors.Items.Add(_statusRights);
+        errors.Visible = false;
+        _statusText.TextChanged += (_, _) => errors.Visible = !string.IsNullOrEmpty(_statusText.Text);
 
         var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1 };
         root.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
@@ -121,10 +100,10 @@ sealed class MainForm : Form
         root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));  // content
         root.RowStyles.Add(new RowStyle(SizeType.AutoSize));      // status bar
         root.RowCount = 3;
-        header.Dock = DockStyle.Fill;
+        _banner.Dock = DockStyle.Fill;
         host.Dock = DockStyle.Fill;
         errors.Dock = DockStyle.Fill;
-        root.Controls.Add(header, 0, 0);
+        root.Controls.Add(_banner, 0, 0);
         root.Controls.Add(host, 0, 1);
         root.Controls.Add(errors, 0, 2);
 
@@ -145,79 +124,49 @@ sealed class MainForm : Form
 
     Control BuildDeviceSection()
     {
-        _devices.View = View.Details;
-        _devices.CheckBoxes = true;
-        _devices.FullRowSelect = true;
-        _devices.GridLines = true;
-        _devices.Columns.Add("设备", Ui.Px(260));
-        _devices.Columns.Add("类型", Ui.Px(90));
-        _devices.Columns.Add("身份", Ui.Px(90));
-        _devices.Columns.Add("此刻", Ui.Px(80));
-        _devices.ItemChecked += (_, _) => RefreshDeviceNote();
-
-        _devicesNote = Ui.Note("");
-
+        TriggerPicker.Configure(_devices);
+        var refresh = Ui.Action("刷新设备", () => _ = LoadDevicesAsync());
+        refresh.Enabled = !_oneClick.Checked;
+        _oneClick.CheckedChanged += (_, _) =>
+        {
+            refresh.Enabled = !_oneClick.Checked;
+            _devices.Enabled = !_oneClick.Checked && !_loading;
+        };
         var children = Ui.Stack();
-        Ui.Add(children, Ui.Fixed(_devices, 160));
-        Ui.Add(children, _devicesNote);
+        Ui.Add(children, _oneClick);
+        Ui.Add(children, Ui.Fixed(_devices, 185));
         Ui.Add(children, Ui.ButtonRow(
-            Ui.Action("重新枚举", () => _ = LoadDevicesAsync()),
+            refresh,
             Ui.Action("保存", SaveSettings)));
 
-        return Ui.Section("触发设备", children);
+        return Ui.Section("解锁方式", children);
     }
 
     Control BuildCredentialSection()
     {
-        _credentialState = Ui.Note("");
-
         var children = Ui.Stack();
-        Ui.Add(children, _credentialState);
-        Ui.Add(children, Ui.ButtonRow(
-            Ui.Action("录入 / 更新口令", EnrollElevated),
-            Ui.Action("删除口令", DeleteCredential)));
-
+        _enrollButton = Ui.Action("录入口令", EnrollElevated);
+        _deleteButton = Ui.Action("删除口令", DeleteCredential);
+        Ui.Add(children, Ui.ButtonRow(_enrollButton, _deleteButton));
         return Ui.Section("账户口令", children);
-    }
-
-    Control BuildSwitchSection()
-    {
-        var children = Ui.Stack();
-        Ui.Add(children, Ui.ButtonRow(
-            Ui.Action("暂停", () => SetEnabled(paused: true)),
-            Ui.Action("启用", () => SetEnabled(paused: false))));
-
-        return Ui.Section("暂停与启用", children);
     }
 
     Control BuildInstallSection()
     {
-        _installState = Ui.Note("");
         _installButton = Ui.Action("安装", InstallOrUpdate);
-
+        _pauseButton = Ui.Action("暂停解锁", () => SetEnabled(!File.Exists(Paths.DisableCpFile)));
         var children = Ui.Stack();
-        Ui.Add(children, _installState);
-        Ui.Add(children, Ui.ButtonRow(_installButton));
-        Ui.Add(children, Ui.Note(
-            "卸载：双击程序目录下的 uninstall-admin.cmd（会弹一次 UAC），加 removedata 参数连数据目录一起删。"));
-
-        return Ui.Section("安装", children);
+        Ui.Add(children, Ui.ButtonRow(_installButton, _pauseButton));
+        return Ui.Section("管理", children);
     }
 
-    /// <summary>
-    /// The footer: who wrote it, and the donation QR.
-    ///
-    /// The last block of the page, not a bar pinned to the bottom of the window: the page is a
-    /// scrolling column, and a pinned footer would eat 110 logical pixels of every screen height for
-    /// something read once.
-    /// </summary>
     Control BuildAboutSection()
     {
         var text = new Label
         {
             AutoSize = true,
             Margin = Ui.Pad(12, 6, 0, 0),
-            Text = "（酷安）@Kinetix_x\n← 支持作者（支付宝）",
+            Text = "酷安 @Kinetix_x\n支付宝支持作者",
         };
 
         var row = new FlowLayoutPanel
@@ -282,11 +231,11 @@ sealed class MainForm : Form
         var children = Ui.Stack();
         Ui.Add(children, Ui.ButtonRow(
             Ui.Action("运行自检", () => RunJob("doctor", Array.Empty<string>(), true,
-                "全链路自检",
-                "注册、ACL、agent、设备的完整检查（需要一次 UAC 授权）。")),
+                "运行自检",
+                "检查安装、权限和设备状态。")),
             Ui.Action("验证口令", () => RunJob("verify", new[] { "--compare" }, elevated: true,
                 "验证保管的口令",
-                "用锁屏同样的打包方式把口令交给 Windows：一次成功即证明加密、打包和口令都对。")),
+                "通过 Windows 验证已保存的口令。")),
             Ui.Action("复制诊断信息", CopyDiagnostics),
             Ui.Action("打开数据目录", Shell.OpenDataDirectory)));
 
@@ -300,253 +249,80 @@ sealed class MainForm : Form
         try
         {
             var cfg = AppConfig.Load();
-            var now = DateTime.UtcNow;
-            var installed = File.Exists(Path.Combine(Host.InstallDirectory, "btwu.exe"));
-            var registered = Registration.IsRegistered;
+            var installed = Installed;
             var credentialExists = CredentialStore.Exists;
             var disabled = File.Exists(Paths.DisableCpFile);
-            var pauseUntil = PresenceChannel.ReadSuppressUntil();
-            var paused = pauseUntil > now.Ticks;
+            var status = StatusView.Read(cfg, installed, Registration.IsRegistered, credentialExists, disabled);
+            _banner.Text = status.Header();
+            _banner.BackColor = status.Background();
 
-            var haveState = PresenceChannel.TryRead(out var snapshot);
-            var age = haveState && snapshot.HeartbeatTicks > 0
-                ? now - new DateTime(snapshot.HeartbeatTicks, DateTimeKind.Utc)
-                : TimeSpan.MaxValue;
-
-            // ------------------------------------------------------------------ banner
-            // One short verdict, in the words the state is actually about: is the key connected, and
-            // therefore is password-free unlocking available. Everything that used to be a second and
-            // third line of detail is either this sentence or the status bar at the bottom.
-            (string text, Color back) verdict;
-            if (!installed)
-                verdict = ("尚未安装 —— 免密不可用。", Color.FromArgb(232, 232, 232));
-            else if (disabled)
-                verdict = ("已暂停 —— 免密不可用。", Color.FromArgb(255, 214, 165));
-            else if (!registered)
-                verdict = ("凭据提供程序未注册 —— 免密不可用。", Color.FromArgb(255, 214, 165));
-            else if (!credentialExists)
-                verdict = ("还没有录入口令 —— 免密不可用。", Color.FromArgb(255, 214, 165));
-            else if (cfg.Triggers.Count == 0)
-                verdict = ("还没有选择触发设备 —— 免密不可用。", Color.FromArgb(255, 214, 165));
-            else if (!haveState)
-                verdict = ("后台 agent 从未启动过 —— 免密不可用。", Color.FromArgb(255, 199, 199));
-            // Staleness alone does NOT mean the agent is broken: the heartbeat deliberately stops
-            // re-stamping while the device is away (there is nothing the lock screen could act on), so
-            // "absent two hours ago and never restamped" is the normal shape after walking away with
-            // the keyboard. What is a real problem is a *stale file that still says present* - that is
-            // an agent that died while the device was there, and the lock screen will refuse to unlock
-            // with no explanation at all. Those two must not share a message.
-            else if (age > PresenceChannel.MaxAge && snapshot.Present)
-                verdict = ("后台 agent 停止发布，而停下时设备在场 —— 免密不可用。请重启后台 agent。", Color.FromArgb(255, 199, 199));
-            else if (snapshot.Present)
-                verdict = ("已连接 —— 免密可用。", Color.FromArgb(198, 232, 198));
-            else
-                verdict = ("未连接 —— 免密不可用（设备回来即可用）。", Color.FromArgb(255, 242, 204));
-
-            _banner.Text = verdict.text;
-            _banner.BackColor = verdict.back;
-
-            // ------------------------------------------------------------------ detail
-            var devices = cfg.Triggers.Count == 0
-                ? "未选择"
-                : string.Join("、", cfg.Triggers.Select(t => t.Name));
-            _detail.Text = $"触发设备：{devices}";
-
-            var cooldownLeft = PresenceChannel.ReadUnlockCooldownUntil() - now.Ticks;
-            if (cooldownLeft > 0)
-                _detail.Text += $"　　（刚解锁，{cooldownLeft / TimeSpan.TicksPerSecond} 秒内不重复解锁）";
-
-            _statusText.Text = haveState
-                ? $"状态文件 {Describe(age)}写入　|　数据目录 {Paths.DataDir}"
-                : $"没有状态文件　|　数据目录 {Paths.DataDir}";
-            _statusRights.Text = Registration.IsElevated ? "管理员" : "普通用户";
-
-            RefreshInstallState(installed);
-            RefreshCredentialState();
+            _installButton.Text = !installed ? "安装" : Host.RunningFromInstallDirectory ? "修复" : "更新";
+            _pauseButton.Enabled = installed || disabled;
+            _pauseButton.Text = disabled ? "启用解锁" : "暂停解锁";
+            _enrollButton.Text = credentialExists ? "更新口令" : "录入口令";
+            _deleteButton.Enabled = credentialExists;
         }
         catch (Exception ex)
         {
             // A status view that throws is worse than one that is momentarily wrong.
-            _banner.Text = $"读取状态失败：{ex.Message}";
-            _banner.BackColor = Color.FromArgb(255, 199, 199);
+            _banner.Text = UnlockStatus.Attention.Header();
+            _banner.BackColor = UnlockStatus.Attention.Background();
+            _statusText.Text = $"读取失败：{ex.Message}";
         }
-    }
-
-    void RefreshInstallState(bool installed)
-    {
-        var installedExe = Path.Combine(Host.InstallDirectory, "btwu.exe");
-        _installState.Text = installed
-            ? $"已安装到 {Host.InstallDirectory}"
-              + $"（{new FileInfo(installedExe).LastWriteTime:yyyy-MM-dd HH:mm}）"
-              + (Host.RunningFromInstallDirectory
-                  ? "\n本程序正运行在安装目录里：只能重做注册，不会更新文件。"
-                  : "")
-            : "未安装。";
-
-        // 装过之后这个按钮只会做一件事：更新。文案跟着状态走，不要让人猜它这次会干什么。
-        _installButton.Text = installed ? "更新" : "安装";
-    }
-
-    void RefreshCredentialState()
-    {
-        // Only loaded when the file is actually readable. TryLoad() on a file whose ACL excludes us
-        // fails inside DPAPI and writes an ERR line to agent.log - harmless, but this runs on a timer
-        // and a diagnostic that fills the log it is meant to help read is worse than none.
-        //
-        // The unreadable case used to explain the ACL in a parenthesis. It does not need to: the
-        // window is running unelevated, and every button that touches cred.bin raises UAC by itself.
-        var unreadable = CredentialStore.ExistsButUnreadable();
-        _credentialState.Text = unreadable
-            ? "已保存"
-            : CredentialStore.Exists
-                ? DescribeCredential(CredentialStore.TryLoad())
-                : "未保存";
     }
 
     static string LocalTime(long ticks) => ticks <= 0
         ? "-"
         : new DateTime(ticks, DateTimeKind.Utc).ToLocalTime().ToString("HH:mm:ss", CultureInfo.InvariantCulture);
 
-    static string Describe(TimeSpan age)
-    {
-        if (age == TimeSpan.MaxValue) return "从未";
-        if (age.TotalSeconds < 1.5) return "刚刚";
-        if (age.TotalSeconds < 90) return $"{age.TotalSeconds:F0} 秒前";
-        if (age.TotalMinutes < 90) return $"{age.TotalMinutes:F1} 分钟前";
-        return $"{age.TotalHours:F1} 小时前";
-    }
-
-    static string DescribeCredential(StoredCredential? credential) =>
-        credential is null
-            ? "文件存在但解不开（DPAPI 失败，或换了机器 / 账户）"
-            : $"已保存 —— {credential.UserName}@{credential.DomainOrLocalMachine}";
-
-    // =================================================================== devices
-
     async Task LoadDevicesAsync()
     {
+        if (_loading) return;
+        _loading = true;
+        _devices.Enabled = false;
+        const string loading = "正在读取设备…";
+        _statusText.Text = loading;
         try
         {
-            _devicesNote.Text = "正在枚举已配对的蓝牙设备…";
-            _devices.Enabled = false;
-            Log.Info("gui: 开始枚举已配对设备");
-
-            var found = await Task.Run(() => DeviceInventory.ListAsync());
-            Log.Info($"gui: 枚举完成，{found.Count} 台");
-
-            var configured = AppConfig.Load().Triggers
-                .Select(t => t.Id)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            _devices.BeginUpdate();
-            _devices.Items.Clear();
-            foreach (var device in found)
-            {
-                var item = new ListViewItem(new[]
-                {
-                    device.Name,
-                    device.Kind,
-                    device.Identity.KindText,
-                    device.Connected ? "已连接" : "未连接",
-                })
-                {
-                    Tag = device,
-                    Checked = configured.Contains(device.Id),
-                };
-
-                // Pure black for every row, deliberately. The previous version greyed out anything that
-                // was not a HID keyboard to hint at the category gate - and with the gate gone, grey
-                // text just reads as "disabled/untickable", which is the opposite of the rule now.
-                // The identity is still in its own column, and the note says which picks are not input
-                // devices.
-                _devices.Items.Add(item);
-            }
-            _devices.EndUpdate();
-
-            if (_devices.Items.Count == 0)
-            {
-                _devicesNote.Text = "没有找到已配对的蓝牙设备。请先在 Windows 设置里配对那只键盘。";
-                return;
-            }
-
-            if (!_devices.Items.Cast<ListViewItem>().Any(i => i.Checked))
-                Check((_, device) => device.Identity.Kind == HidKind.Keyboard);
-            RefreshDeviceNote();
+            var found = await Task.Run(DeviceInventory.ListAsync);
+            if (IsDisposed) return;
+            TriggerPicker.Populate(_devices, found);
+            if (_statusText.Text == loading) _statusText.Text = "";
         }
-        catch (Exception ex)
-        {
-            _devicesNote.Text = $"枚举失败：{ex.Message}";
-        }
+        catch (Exception ex) { _statusText.Text = $"读取设备失败：{ex.Message}"; }
         finally
         {
-            _devices.Enabled = true;
+            _loading = false;
+            if (!IsDisposed) _devices.Enabled = !_oneClick.Checked;
         }
-    }
-
-    void Check(Func<ListViewItem, DeviceItem, bool> predicate)
-    {
-        _devices.BeginUpdate();
-        foreach (ListViewItem item in _devices.Items)
-            if (item.Tag is DeviceItem device) item.Checked = predicate(item, device);
-        _devices.EndUpdate();
-        RefreshDeviceNote();
-    }
-
-    /// <summary>
-    /// The one line that replaces the category gate: what you tick is what counts, so the list says
-    /// which of the ticked devices are not input devices. Not a confirmation dialog - just a fact, in
-    /// the place where the decision is made.
-    /// </summary>
-    void RefreshDeviceNote()
-    {
-        if (_devices.Items.Count == 0) return;
-
-        var selected = _devices.CheckedItems.Cast<ListViewItem>()
-            .Select(i => i.Tag).OfType<DeviceItem>().ToList();
-        if (selected.Count == 0)
-        {
-            _devicesNote.Text = "还没有勾选。没有触发设备时，锁屏上的凭据只会锁屏、永远不会解锁。";
-            return;
-        }
-
-        var notInput = selected.Where(d => !d.Identity.HidPresent).ToList();
-        _devicesNote.Text = notInput.Count == 0
-            ? $"已勾选 {selected.Count} 台。不检查设备类别：勾上的设备连着就算你在场。"
-            : $"已勾选 {selected.Count} 台。注意 {string.Join("、", notInput.Select(d => d.Name))} 不是输入设备"
-              + "（手机 / 耳机 / 音箱都算不清），它连着也就等于你在场。";
     }
 
     void SaveSettings()
     {
-        var selected = _devices.CheckedItems.Cast<ListViewItem>()
-            .Select(i => i.Tag).OfType<DeviceItem>().ToList();
-        if (selected.Count == 0)
+        if (_loading && !_oneClick.Checked)
         {
-            Shell.Error(this, "Btwu", "至少要勾选一只触发设备。");
+            _statusText.Text = "读取完成后请重新保存。";
             return;
         }
-
+        var selected = TriggerPicker.Selected(_devices);
+        if (!TriggerPicker.Confirm(this, _oneClick.Checked, selected)) return;
         try
         {
+            var sid = _oneClick.Checked ? Program.ResolveInteractiveUserSid() : "";
+            if (_oneClick.Checked && !Program.IsAccountSid(sid))
+                throw new InvalidOperationException("无法确认当前桌面所属的账户 SID。");
             var cfg = AppConfig.Load();
-            cfg.Triggers = selected.Select(TriggerDevice.From).ToList();
+            if (!_oneClick.Checked) cfg.Triggers = selected.Select(TriggerDevice.From).ToList();
 
-            // The window does not offer a category gate (see the class comment). Writing it
-            // explicitly keeps config.json consistent with what the list shows: whatever is ticked
-            // counts. `doctor` prints this, and the CLI can still set it to Keyboard.
-            cfg.RequiredHidKind = "Any";
-
-            // This build is unlock-only: it never locks the screen on its own. That is why the grace
-            // period is gone from the window - it only ever answered "how long after the device leaves
-            // before we lock", and there is no longer a lock to delay. The agent still understands the
-            // flag (and `btwu pause`), so anyone who wants the old behaviour can turn it back on in
-            // config.json; the panel just does not offer it.
+            if (!_oneClick.Checked) cfg.RequiredHidKind = "Any";
             cfg.LockOnAbsence = false;
+            cfg.AutoUnlock = true;
             cfg.Save();
+            Paths.SetOneClick(_oneClick.Checked, sid);
         }
         catch (Exception ex)
         {
-            Shell.Error(this, "Btwu", $"保存失败：{ex.Message}");
+            Shell.Error(this, "KineWinUnlock", $"保存失败：{ex.Message}");
             return;
         }
 
@@ -557,28 +333,17 @@ sealed class MainForm : Form
         // the status bar instead of asking.
         var (ok, message) = AgentControl.Exists
             ? AgentControl.Restart()
-            : (false, $"计划任务 {AgentControl.TaskName} 不存在 —— 先点「安装」。");
-        _statusText.Text = ok ? "已保存并重启后台 agent，新设置已生效。" : $"已保存，但重启失败：{message}";
+            : (false, "请先安装后台任务。");
+        _statusText.Text = ok ? "已保存" : $"已保存，但重启失败：{message}";
 
         if (!ok && Shell.Confirm(this, "需要管理员", message + "\n\n要以管理员身份重试一次吗？（会弹出 UAC）"))
             RunJob("agent-restart", Array.Empty<string>(), elevated: true,
-                "重启后台 agent", "结束后台 agent 并重新启动计划任务，让它读到新的配置。");
+                "重启后台", "应用新设置。");
     }
 
     // ================================================================ credential
 
     async void EnrollElevated()
-    {
-        if (await EnrollAsync())
-            Shell.Info(this, "Btwu", "口令已保存。\n\n按 Win+L 实测一次：设备在场时应当能免密回到桌面。");
-    }
-
-    /// <summary>
-    /// Opens the elevated enrollment dialog and waits for it to finish. Returns whether a credential
-    /// exists afterwards, so the first-install path can chain into it instead of telling the user to
-    /// come back and do this later.
-    /// </summary>
-    async Task<bool> EnrollAsync()
     {
         var logPath = Host.NewLogPath("enroll");
         var command = $"--enroll-gui --log {Host.Quote(logPath)}";
@@ -586,11 +351,11 @@ sealed class MainForm : Form
         var process = Host.Start(command, elevated: true, out var error);
         if (process is null)
         {
-            Shell.Error(this, "Btwu", error ?? "无法启动录入对话框。");
-            return false;
+            Shell.Error(this, "KineWinUnlock", error ?? "无法启动录入对话框。");
+            return;
         }
 
-        _statusText.Text = "请在刚打开的窗口里完成录入…";
+        _statusText.Text = "正在录入口令…";
         UseWaitCursor = true;
         Enabled = false;
 
@@ -619,7 +384,7 @@ sealed class MainForm : Form
 
         LoadSettings();
         RefreshStatus();
-        return CredentialStore.Exists;
+        await LoadDevicesAsync();
     }
 
     static bool TranscriptHasMarker(string path)
@@ -641,15 +406,15 @@ sealed class MainForm : Form
     {
         if (!CredentialStore.Exists)
         {
-            Shell.Info(this, "Btwu", "本来就没有保管的口令。");
+            Shell.Info(this, "KineWinUnlock", "未保存口令。");
             return;
         }
         if (!Shell.Confirm(this, "删除保管的口令",
-                $"删除 {Paths.CredentialFile} 之后不会再有免密解锁，触发设备与其余配置保留。\n\n确定删除吗？"))
+                "删除后无法免密解锁，设备设置将保留。确定删除？"))
             return;
 
         RunJob("delete-credential", Array.Empty<string>(), elevated: true,
-            "删除保管的口令", "删除 cred.bin（只有 SYSTEM 与 Administrators 能读写，需要一次 UAC）。");
+            "删除保管的口令", "移除已保存的账户口令。");
 
         RefreshStatus();
     }
@@ -680,7 +445,7 @@ sealed class MainForm : Form
         }
         catch (Exception ex)
         {
-            Shell.Error(this, "Btwu", ex.Message);
+            Shell.Error(this, "KineWinUnlock", ex.Message);
             return;
         }
 
@@ -691,7 +456,7 @@ sealed class MainForm : Form
 
     void InstallOrUpdate()
     {
-        var installed = File.Exists(Path.Combine(Host.InstallDirectory, "btwu.exe"));
+        var installed = Installed;
 
         // 顺序是「先录口令、再安装」：先有口令，装完就能直接用。第一次安装把两步合成**一次授权** ——
         // 面板把 --enroll-first 交给那个已经提权的作业进程，由它在同一个令牌下先弹录入对话框，
@@ -700,18 +465,20 @@ sealed class MainForm : Form
         if (!installed && !CredentialStore.Exists)
         {
             if (!Shell.Confirm(this, "先录入口令",
-                    "第一次安装要先录入一次 Windows 账户口令 —— 免密解锁用的就是它。\n\n现在一起做完吗？"))
+                    "首次安装需录入 Windows 账户口令。继续？"))
                 return;
             args.Add("--enroll-first");
         }
 
-        var description = "复制到 Program Files、注册凭据提供程序与登录自启，最后跑一次自检。一次 UAC 授权。";
+        var description = "安装登录组件并设置开机自启。";
         if (Host.RunningFromInstallDirectory)
-            description += "\n\n⚠ 本程序正运行在安装目录里，这一步只会重做注册，不会更新文件。";
+            description = "修复注册和自启设置。";
 
         RunJob("install", args.ToArray(), elevated: true,
-            installed ? "更新到 Program Files" : "安装到 Program Files", description);
+            _installButton.Text + " KineWinUnlock", description);
 
+        LoadSettings();
+        _ = LoadDevicesAsync();
         RefreshStatus();
     }
 
@@ -722,10 +489,10 @@ sealed class MainForm : Form
     {
         var text = new System.Text.StringBuilder();
         var area = Screen.FromControl(this).WorkingArea;
-        text.AppendLine("=== Btwu 诊断快照 ===");
+        text.AppendLine("=== KineWinUnlock 诊断快照 ===");
         text.AppendLine($"时间:       {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
         text.AppendLine($"版本目录:   {AppContext.BaseDirectory}");
-        text.AppendLine($"安装目录:   {Host.InstallDirectory}（{(File.Exists(Path.Combine(Host.InstallDirectory, "btwu.exe")) ? "已安装" : "不存在")}）");
+        text.AppendLine($"安装目录:   {Host.InstallDirectory}（{(Installed ? "已安装" : "不存在")}）");
         text.AppendLine($"数据目录:   {Paths.DataDir}");
         text.AppendLine($"权限:       {(Registration.IsElevated ? "管理员" : "普通用户")} / {Environment.UserName}");
         text.AppendLine($"系统:       {Environment.OSVersion} / {System.Runtime.InteropServices.RuntimeInformation.OSArchitecture}");
@@ -739,7 +506,7 @@ sealed class MainForm : Form
         text.AppendLine($"  CLSID 已列入 Winlogon: {Registration.IsListedWithWinlogon}");
         text.AppendLine($"保管口令:     {(CredentialStore.Exists ? "存在" : "不存在")}"
                         + (CredentialStore.ExistsButUnreadable() ? "（当前权限读不到）" : ""));
-        text.AppendLine($"解锁方式:     {(File.Exists(Paths.AutoSubmitFile) ? "全自动" : "回车模式")}");
+        text.AppendLine($"解锁方式:     {(Paths.OneClick ? "无锁" : File.Exists(Paths.AutoSubmitFile) ? "全自动" : "按键解锁")}");
         text.AppendLine($"应急开关:     {(File.Exists(Paths.DisableCpFile) ? "已停用凭据提供程序" : "正常")}");
         text.AppendLine();
         text.AppendLine($"触发设备 ({cfg.Triggers.Count}):");
@@ -780,11 +547,11 @@ sealed class MainForm : Form
         try
         {
             Clipboard.SetText(text.ToString());
-            Shell.Info(this, "Btwu", "诊断快照已复制到剪贴板。");
+            Shell.Info(this, "KineWinUnlock", "诊断快照已复制到剪贴板。");
         }
         catch (Exception ex)
         {
-            Shell.Error(this, "Btwu", $"复制失败：{ex.Message}");
+            Shell.Error(this, "KineWinUnlock", $"复制失败：{ex.Message}");
         }
     }
 
@@ -807,15 +574,9 @@ sealed class MainForm : Form
 
     // ===================================================================== plumbing
 
-    /// <summary>
-    /// Nothing to load into controls any more: the window's only inputs are the device checkboxes
-    /// (filled by <see cref="LoadDevicesAsync"/>) and the buttons. Kept because the enrollment dialog
-    /// and the save path both call it, and because a page that reads nothing and writes nothing is
-    /// exactly what "unlock-only, no settings" means.
-    /// </summary>
     void LoadSettings()
     {
-        RefreshCredentialState();
+        _oneClick.Checked = Paths.OneClick;
     }
 
     /// <summary>

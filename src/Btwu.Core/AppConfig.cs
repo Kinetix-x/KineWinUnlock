@@ -7,7 +7,7 @@ public sealed class TriggerDevice
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
 
-    /// <summary>"BLE", "Classic", or "" to let the agent try BLE first and fall back to classic.</summary>
+    /// <summary>BLE, Classic, Receiver, Dock, USB or Display. An empty kind requests Bluetooth discovery.</summary>
     public string Kind { get; set; } = "";
 
     /// <summary>
@@ -57,7 +57,7 @@ public sealed class AppConfig
     /// </summary>
     public bool LockOnAbsence { get; set; } = false;
 
-    /// <summary>Allow the credential provider to submit the stored credential with no user interaction.</summary>
+    /// <summary>Allow lock-screen unlock. Unattended submission additionally requires the autosubmit marker.</summary>
     public bool AutoUnlock { get; set; } = true;
 
     /// <summary>
@@ -80,11 +80,10 @@ public sealed class AppConfig
     public int StartupGraceSeconds { get; set; } = 90;
 
     /// <summary>
-    /// How often the published state is re-stamped so the credential provider keeps believing the
-    /// agent is alive. This is the agent's main steady-state disk write, so it is deliberately a
-    /// multiple of the 15s freshness window rather than a large fraction of it.
+    /// Connected heartbeat interval, clamped to 1–7 seconds for a 15-second freshness window.
+    /// Disconnected devices publish once, then wait for a change.
     /// </summary>
-    public int HeartbeatMilliseconds { get; set; } = 5000;
+    public int HeartbeatMilliseconds { get; set; } = 7000;
 
     /// <summary>
     /// Backstop poll interval. ConnectionStatusChanged supplies the immediate edge, so this only has

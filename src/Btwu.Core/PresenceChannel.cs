@@ -22,6 +22,10 @@ namespace Btwu.Core;
 public sealed class PresenceSnapshot
 {
     public const string Header = "BTWU1";
+    // A distinct header makes an older provider reject a device-free heartbeat.
+    public const string ManualHeader = "BTWUM";
+    public bool OneClick { get; init; }
+    public bool Available => Present || OneClick;
 
     /// <summary>A trigger device is connected right now. Undebounced - see the type summary.</summary>
     public bool Present { get; init; }
@@ -73,8 +77,10 @@ public static class PresenceChannel
     {
         try { Paths.EnsureDataDir(); } catch { /* the write below reports the real failure */ }
 
+        if (snapshot.OneClick && (snapshot.Present || snapshot.UnlockWindowSeconds != 0)) return false;
+        var header = snapshot.OneClick ? PresenceSnapshot.ManualHeader : PresenceSnapshot.Header;
         var text = string.Create(CultureInfo.InvariantCulture,
-            $"{PresenceSnapshot.Header} {(snapshot.Present ? 1 : 0)} {snapshot.SinceTicks} {snapshot.HeartbeatTicks} " +
+            $"{header} {(snapshot.Present ? 1 : 0)} {snapshot.SinceTicks} {snapshot.HeartbeatTicks} " +
             $"{snapshot.SuppressUntilTicks} {(snapshot.AutoUnlock ? 1 : 0)} {snapshot.UnlockWindowSeconds}\n");
 
         // Unique per process AND per thread. A shared temp name is not merely inefficient: two writers
@@ -89,10 +95,6 @@ public static class PresenceChannel
             {
                 File.WriteAllText(tmp, text);
                 File.Move(tmp, Paths.PresenceFile, overwrite: true);
-
-                // Best effort: sweep the shared name the pre-2026-10-14 build used, so an orphan from
-                // an older agent does not linger in the data directory forever.
-                try { File.Delete(Paths.PresenceFile + ".tmp"); } catch { }
 
                 return true;
             }
@@ -170,17 +172,20 @@ public static class PresenceChannel
                 raw = reader.ReadToEnd();
 
             var parts = raw.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length < 5 || parts[0] != PresenceSnapshot.Header) return false;
+            if (parts.Length != 7 || parts[0] is not (PresenceSnapshot.Header or PresenceSnapshot.ManualHeader) ||
+                parts[1] is not ("0" or "1") || parts[5] is not ("0" or "1")) return false;
             snapshot = new PresenceSnapshot
             {
                 Present = parts[1] == "1",
+                OneClick = parts[0] == PresenceSnapshot.ManualHeader,
                 SinceTicks = long.Parse(parts[2], CultureInfo.InvariantCulture),
                 HeartbeatTicks = long.Parse(parts[3], CultureInfo.InvariantCulture),
                 SuppressUntilTicks = long.Parse(parts[4], CultureInfo.InvariantCulture),
-                AutoUnlock = parts.Length > 5 && parts[5] == "1",
-                UnlockWindowSeconds = parts.Length > 6 ? int.Parse(parts[6], CultureInfo.InvariantCulture) : 0,
+                AutoUnlock = parts[5] == "1",
+                UnlockWindowSeconds = int.Parse(parts[6], CultureInfo.InvariantCulture),
             };
-            return true;
+            return snapshot.UnlockWindowSeconds >= 0 && snapshot.SuppressUntilTicks >= 0 &&
+                   (!snapshot.OneClick || (!snapshot.Present && snapshot.UnlockWindowSeconds == 0));
         }
         catch
         {
@@ -200,14 +205,18 @@ public static class PresenceChannel
     /// </summary>
     public static (bool unlock, string reason) Evaluate(PresenceSnapshot s, DateTime nowUtc)
     {
-        if (!s.Present) return (false, "触发设备此刻没连着");
+        if (s.OneClick != Paths.OneClick) return (false, "解锁方式已变更，等待后台刷新");
+        if (File.Exists(Paths.DisableCpFile) || ReadSuppressUntil() > nowUtc.Ticks) return (false, "已暂停");
+        if (!s.Available) return (false, "触发设备此刻没连着");
         if (!s.AutoUnlock) return (false, "配置里关掉了自动解锁");
+        if (s.SinceTicks <= 0 || s.SinceTicks > s.HeartbeatTicks || s.HeartbeatTicks > nowUtc.Ticks)
+            return (false, "状态时间异常");
         if (nowUtc.Ticks - s.HeartbeatTicks > MaxAge.Ticks) return (false, "状态文件过期（agent 没在运行？）");
         if (nowUtc.Ticks < s.SuppressUntilTicks)
             return (false, $"抑制中，到 {new DateTime(s.SuppressUntilTicks, DateTimeKind.Utc).ToLocalTime():HH:mm:ss}");
         if (s.UnlockWindowSeconds > 0 && nowUtc.Ticks - s.SinceTicks > TimeSpan.FromSeconds(s.UnlockWindowSeconds).Ticks)
             return (false, $"在场时间已超过 {s.UnlockWindowSeconds} 秒（解锁窗口策略）");
-        return (true, "触发设备在场，且状态是新鲜的");
+        return (true, s.OneClick ? "无锁" : "触发设备在场，且状态是新鲜的");
     }
 
     public static long ReadSuppressUntil()

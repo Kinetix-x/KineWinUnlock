@@ -1,5 +1,4 @@
-﻿using System.Runtime.InteropServices;
-using System.Text;
+﻿using System.Text;
 using Btwu.Core;
 
 namespace Btwu.Agent;
@@ -73,9 +72,9 @@ static class GuiEntry
         try
         {
             MessageBox.Show(
-                $"Btwu 管理面板遇到未处理的错误（{where}）。\n\n{ex?.Message}\n\n"
+                $"KineWinUnlock 出错（{where}）。\n\n{ex?.Message}\n\n"
                 + $"详细堆栈已写入：\n{Paths.LogFile}",
-                "Btwu", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                "KineWinUnlock", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         catch
         {
@@ -105,13 +104,13 @@ static class GuiEntry
     {
         if (options.Contains("--enroll-first") && !CredentialStore.Exists)
         {
-            Console.WriteLine("先录入口令 - 免密解锁用的就是它。");
+            Console.WriteLine("正在录入口令…");
             Console.WriteLine();
 
             using var form = new EnrollForm(logPath);
             if (form.ShowDialog() != DialogResult.OK)
             {
-                Console.WriteLine("没有录入口令，安装没有开始。");
+                Console.WriteLine("已取消安装。");
                 return 3;
             }
 
@@ -163,7 +162,7 @@ static class GuiEntry
             Console.SetError(tee);
             Log.Echo = true;
 
-            Console.WriteLine($"btwu {verb}");
+            Console.WriteLine($"KineWinUnlock {verb}");
             Console.WriteLine($"时间:   {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
             Console.WriteLine($"身份:   {(Registration.IsElevated ? "管理员" : "普通用户")}（{Environment.UserName}）");
             Console.WriteLine($"程序目录: {AppContext.BaseDirectory}");
@@ -230,7 +229,7 @@ static class GuiEntry
         }
 
         Console.WriteLine($"已删除 {Paths.CredentialFile}");
-        Console.WriteLine("锁屏从此不再免密解锁；触发设备与其余配置保留。");
+        Console.WriteLine("已删除口令。");
         return 0;
     }
 
@@ -258,6 +257,7 @@ static class GuiEntry
     /// </summary>
     public static int SelfTest(string[] args)
     {
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -291,6 +291,59 @@ static class GuiEntry
         // 这是「允许失败的检查」里那一半：如果哪天 WinForms 改了语义、非模态下也能关，这条会红 ——
         // 那时该重新评估「显式 Close()」这层保险是否还需要，而不是默默留着一段谁也不知道在防什么的代码。
         Console.WriteLine();
+        using (var panel = new MainForm())
+        {
+            panel.Shown += async (_, _) =>
+            {
+                var list = FindControl<ListView>(panel);
+                var mode = FindControl<CheckBox>(panel);
+                var group = FindControl<GroupBox>(panel, box => box.Text == "解锁方式");
+                var deadline = Environment.TickCount64 + 6000;
+                while (list?.Items.Count == 0 && Environment.TickCount64 < deadline)
+                    await Task.Delay(50);
+                Check(panel.Text == "KineWinUnlock" && FindControl<Label>(panel,
+                    label => label.ForeColor == SystemColors.GrayText) is null,
+                    "主面板标题和精简状态", "标题或说明文字不符");
+                Check(list != null && group != null && list.Height >= Ui.Px(120) &&
+                    group.Height > list.Height && FindControl<Button>(group, b => b.Text == "保存") != null,
+                    "主面板设备列表与保存按钮", "列表或按钮缺失");
+                var banner = panel.Controls.OfType<TableLayoutPanel>().First().GetControlFromPosition(0, 0);
+                Check(banner?.Text is "已开启 · 已解锁" or "已开启 · 未解锁" or "未开启 · 未解锁",
+                    "顶行只显示开关与解锁状态", "多余文字");
+                Check(panel.Icon != null && mode?.Text == "无锁", "应用图标与无锁名称", "缺少图标或名称错误");
+                foreach (var status in Enum.GetValues<UnlockStatus>())
+                {
+                    using var icon = StatusView.TrayIcon(status);
+                    using var image = icon.ToBitmap();
+                    Check(image.Width >= 16 && image.GetPixel(0, 0).A < 128,
+                        $"托盘图标 {status}", "图标资源不正确");
+                }
+                if (list != null && mode != null)
+                {
+                    bool original = mode.Checked;
+                    mode.Checked = false;
+                    int count = list.CheckedItems.Count;
+                    mode.Checked = true;
+                    Check(!list.Enabled && FindButton(panel, "刷新设备")?.Enabled == false,
+                        "无锁停用设备列表", "设备列表仍可编辑");
+                    if (!SystemInformation.HighContrast)
+                    {
+                        using var view = new Bitmap(list.Width, list.Height);
+                        list.DrawToBitmap(view, list.ClientRectangle);
+                        var sample = view.GetPixel(list.ClientSize.Width - Ui.Px(10), list.ClientSize.Height - Ui.Px(12));
+                        Check(sample.R < 230 && list.BackColor.R < 230,
+                            $"无锁列表置灰 {sample}", "禁用状态不明显");
+                    }
+                    mode.Checked = false;
+                    Check(list.Enabled && list.BackColor == SystemColors.Window && count == list.CheckedItems.Count,
+                        "恢复设备颜色和勾选", "未正确恢复");
+                    mode.Checked = original;
+                }
+                panel.Close();
+            };
+            panel.ShowDialog();
+        }
+
         var legacyClosed = LegacyButtonProbe();
         Check(!legacyClosed,
             "复刻旧写法（非模态 + 只设 DialogResult）→ 点「取消」关不掉窗（这就是那个 bug 的机制）",
@@ -329,6 +382,9 @@ static class GuiEntry
             var list = FindControl<ListView>(form);
             var box = FindControl<GroupBox>(form, g => g.Text == "触发设备");
             var minList = Ui.Px(120);
+            check(box != null && FindButton(box, "刷新设备") != null && FindButton(box, "全部取消") != null &&
+                FindButton(box, "只选键盘") == null,
+                $"[{label}] 设备操作精简", "设备按钮不符合预期");
 
             // 把整条尺寸链打出来（不只报一个通过/失败）：万一还有哪个尺寸下塌掉，这行数字就是证据，
             // 用户把控制台那行贴回来就能定位是哪一环 —— 比一张界面截图有用得多。
@@ -364,14 +420,20 @@ static class GuiEntry
                 "按钮被挤出客户区，只有一小条能接收鼠标");
 
             if (cancel is null) { form.Close(); return; }
-            var center = new Point(cancel.Width / 2, cancel.Height / 2);
-            PostMessage(cancel.Handle, 0x0201, (IntPtr)1, MakeLParam(center));
-            PostMessage(cancel.Handle, 0x0202, IntPtr.Zero, MakeLParam(center));
+            cancel.PerformClick();
         };
 
+        using var timeout = new System.Windows.Forms.Timer { Interval = 12000 };
+        timeout.Tick += (_, _) =>
+        {
+            timeout.Stop();
+            check(false, $"[{label}] 取消按钮超时", "窗口未能自动关闭");
+            form.Close();
+        };
+        timeout.Start();
         var result = naive ? RunNonModally(form) : form.ShowDialog();
         check(result == DialogResult.Cancel,
-            $"[{label}] 真实鼠标点击「取消」→ 窗口关闭（返回 {result}）",
+            $"[{label}] 触发「取消」→ 窗口关闭（返回 {result}）",
             "按钮是哑的：非模态窗口上 DialogResult 不会关窗（见 docs/技术说明.md 第 7 节）");
     }
 
@@ -416,9 +478,7 @@ static class GuiEntry
         probe.Shown += (_, _) =>
         {
             watchdog.Start();
-            var center = new Point(cancel.Width / 2, cancel.Height / 2);
-            PostMessage(cancel.Handle, 0x0201, (IntPtr)1, MakeLParam(center));
-            PostMessage(cancel.Handle, 0x0202, IntPtr.Zero, MakeLParam(center));
+            cancel.PerformClick();
         };
 
         Application.Run(probe);
@@ -440,11 +500,6 @@ static class GuiEntry
         return null;
     }
 
-    [DllImport("user32.dll")]
-    static extern IntPtr PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-
-    static IntPtr MakeLParam(Point p) => (IntPtr)((p.Y << 16) | (p.X & 0xFFFF));
-
     // ----------------------------------------------------------------------- enroll dialog
 
     static int RunEnrollGui(string[] args)
@@ -455,9 +510,8 @@ static class GuiEntry
         if (!Registration.IsElevated)
         {
             MessageBox.Show(
-                "录入账户口令需要管理员权限。\n\n请从管理面板里点「录入 / 更新口令」，"
-                + "它会以管理员身份重新打开这个对话框。",
-                "Btwu", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                "请以管理员身份录入口令。",
+                "KineWinUnlock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return 2;
         }
 

@@ -1,12 +1,12 @@
 ﻿#requires -version 5.1
 <#
-  Btwu 安装脚本 —— 必须以管理员身份运行。
+  KineWinUnlock 安装脚本 —— 必须以管理员身份运行。
 
   它按顺序做这几件事：
     1. 构建（可用 -SkipBuild 跳过），把 agent 装进 %ProgramFiles%\Btwu；
     2. 把凭据提供程序放进 System32 并注册两个注册表位置；
     3. 建 %ProgramData%\BtwuUnlock 并收紧 ACL（目录给当前用户可写，cred.bin 只给 SYSTEM 和管理员）；
-    4. 注册登录时自启的计划任务（默认 `btwu tray`，加 -Headless 改用无界面的 `btwu run`）；
+    4. 注册登录时自启的计划任务（默认 `KineWinUnlock tray`，加 -Headless 改用无界面的 `KineWinUnlock run`）；
     5. 引导录入账户口令，然后给 cred.bin 上锁；
     6. 跑一次全链路自检。
 
@@ -19,8 +19,8 @@
     -User NAME     指定交互账户（默认当前登录用户）
     -StagedApp DIR 指定要安装的产物目录（默认自动判断：便携目录 or dist\app）
     -StagedDll F   指定 BtwuCredProv.dll（默认取产物目录里的那一份）
-    -KeepPid LIST  逗号分隔的进程号，这些 btwu 进程不会被停掉。
-                   图形面板调用时必须传：调用它的窗口本身就是 btwu.exe，
+    -KeepPid LIST  逗号分隔的进程号，这些 KineWinUnlock 进程不会被停掉。
+                   图形面板调用时必须传：调用它的窗口本身就是 KineWinUnlock.exe，
                    否则「先停掉所有 agent」这一步会把安装程序自己和窗口一起杀掉。
 
   任何一步失败都会明确指出是哪一步；脚本本身不会绕过任何确认。
@@ -99,7 +99,7 @@ function Set-CredentialAcl([string]$file) {
     return $true
 }
 
-# 调用方（图形面板）要保留的进程。见 -KeepPid 的说明：这个脚本按名字杀 btwu 进程，
+# 调用方（图形面板）要保留的进程。见 -KeepPid 的说明：这个脚本按名字杀 KineWinUnlock 进程，
 # 而从面板里运行时，面板自己和这次安装进程都叫 btwu。
 $script:keepPids = @()
 foreach ($part in ($KeepPid -split '[,\s]+')) {
@@ -108,7 +108,9 @@ foreach ($part in ($KeepPid -split '[,\s]+')) {
 }
 
 function Stop-RunningAgent {
-    Get-Process -Name 'btwu' -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-Process -Name 'KineWinUnlock','btwu' -ErrorAction SilentlyContinue | ForEach-Object {
+        # Only stop installed copies. Leave other builds and unrelated processes alone.
+        if (!$_.Path -or (Split-Path -Parent $_.Path) -ne $installDir) { return }
         if ($script:keepPids -contains $_.Id) {
             Write-Note "保留 pid $($_.Id)（调用方指定的安装进程/管理面板）"
             return
@@ -120,7 +122,7 @@ function Stop-RunningAgent {
 
 # --------------------------------------------------------------------------------- 前置检查
 
-Write-Host 'Btwu 蓝牙在场免密解锁 —— 安装' -ForegroundColor White
+Write-Host 'KineWinUnlock 安装' -ForegroundColor White
 
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = (New-Object System.Security.Principal.WindowsPrincipal($identity)).IsInRole(
@@ -142,16 +144,16 @@ Write-Ok "交互账户（写数据目录、跑托盘 agent）: $userId"
 # 两种布局都要能跑，而它们长得不一样：
 #   绿色版   <portable>\app\scripts\install.ps1   产物在脚本的上一层（app\ 就是 %ProgramFiles%\Btwu 的内容）
 #   仓库     <repo>\scripts\install.ps1           产物在 <repo>\dist\app
-# 判断依据是「上一层有没有 btwu.exe」，而不是猜调用方是谁。
+# 判断依据是「上一层有没有 KineWinUnlock.exe」，而不是猜调用方是谁。
 if ([string]::IsNullOrWhiteSpace($StagedApp)) {
     $beside = Split-Path -Parent $PSScriptRoot
-    if (Test-Path (Join-Path $beside 'btwu.exe')) {
+    if (Test-Path (Join-Path $beside 'KineWinUnlock.exe')) {
         $StagedApp = $beside
-    } elseif (Test-Path (Join-Path $root 'dist\app\btwu.exe')) {
+    } elseif (Test-Path (Join-Path $root 'dist\app\KineWinUnlock.exe')) {
         $StagedApp = Join-Path $root 'dist\app'
     } else {
-        throw "找不到要安装的产物。既没有 $beside\btwu.exe，也没有 $root\dist\app\btwu.exe。`n" +
-              "绿色版：请确认整个文件夹完整解压（btwu.exe 与 BtwuCredProv.dll 都在 app\ 里）。`n" +
+        throw "找不到要安装的产物。既没有 $beside\KineWinUnlock.exe，也没有 $root\dist\app\KineWinUnlock.exe。`n" +
+              "绿色版：请确认整个文件夹完整解压（KineWinUnlock.exe 与 BtwuCredProv.dll 都在 app\ 里）。`n" +
               "源码：请先完整跑一次 scripts\build.ps1（不要加 -SkipManaged/-SkipNative）。"
     }
 }
@@ -189,7 +191,7 @@ if (-not $SkipBuild) {
     Write-Step '构建（-SkipBuild：跳过）'
 }
 
-$agentExe = Join-Path $installDir 'btwu.exe'
+$agentExe = Join-Path $installDir 'KineWinUnlock.exe'
 
 # --------------------------------------------------------------- 安装 agent 到 Program Files
 
@@ -206,7 +208,7 @@ if ($stagedFull -eq $installFull) {
     New-Item -ItemType Directory -Force -Path $installDir | Out-Null
     & robocopy $StagedApp $installDir /MIR /NJH /NJS /NP /NFL /NDL /R:1 /W:1 | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "robocopy 失败（退出码 $LASTEXITCODE）" }
-    Write-Ok 'btwu.exe 等文件已就位'
+    Write-Ok 'KineWinUnlock.exe 等文件已就位'
 }
 
 # ------------------------------------------------------------ 注册凭据提供程序（System32）
@@ -239,13 +241,13 @@ if (-not $NoAutostart) {
 
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
         -Settings $settings -Force `
-        -Description 'Btwu 蓝牙在场免密解锁：登录后常驻，设备离开即锁屏，设备回来自动解锁' | Out-Null
+        -Description 'KineWinUnlock 登录后常驻，为锁屏提供已选设备状态或无锁状态。' | Out-Null
     Write-Ok "已注册（登录时以 $userId 身份、普通权限启动）"
 
     # 立刻拉起来一次。触发器是「登录时」，而安装时用户早就登录过了，所以注册完不主动启动的话，
     # 在下次登录之前 agent 根本不在跑：presence.dat 不存在，锁屏上什么都不会发生，
     # doctor 的 [4] 会一直报「agent 从未启动」，而且从现象上完全看不出这只是「还没登录过」。
-    # （安装过程本身还会先杀掉正在运行的 btwu 进程，所以这一步也是必要的补偿。）
+    # （安装过程本身还会先杀掉正在运行的 KineWinUnlock 进程，所以这一步也是必要的补偿。）
     try {
         Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
         Start-Sleep -Milliseconds 900
@@ -256,12 +258,12 @@ if (-not $NoAutostart) {
     }
 
     if ($Headless) {
-        Write-Note '无托盘图标：看不到当前布防状态，用 btwu status 查询'
+        Write-Note '无托盘图标：看不到当前布防状态，用 KineWinUnlock status 查询'
     } else {
         Write-Note '托盘图标可查看状态；想要最低占用请改用 -Headless 重装'
     }
 } else {
-    Write-Warn '-NoAutostart：未注册自启任务，需要自己启动 btwu run 或 btwu tray'
+    Write-Warn '-NoAutostart：未注册自启任务，需要自己启动 KineWinUnlock run 或 KineWinUnlock tray'
 }
 
 # ------------------------------------------------------------------------------ 录入口令
@@ -272,7 +274,7 @@ if (-not $SkipEnroll) {
     & $agentExe enroll
     if ($LASTEXITCODE -ne 0) {
         Write-Warn '录入没有完成 —— 安装会继续，但自动解锁用不了。'
-        Write-Warn 'btwu enroll 现在会在存盘前用 LogonUser 验一次口令；被拒时它不保存、'
+        Write-Warn 'KineWinUnlock enroll 现在会在存盘前用 LogonUser 验一次口令；被拒时它不保存、'
         Write-Warn '不改动 cred.bin，并在上面说明原因（录成了 PIN / 账户是 Microsoft 账户等）。'
         Write-Warn '补齐： scripts\enroll.ps1'
     }
@@ -303,8 +305,8 @@ Write-Host ''
 Write-Host '安装完成。' -ForegroundColor Green
 Write-Host ''
 Write-Host '  怎么验证：'
-Write-Host '    1) 确认触发设备（键盘）已连接，然后按 Win+L 锁屏 —— 应当自动回到桌面；'
-Write-Host '    2) 关掉键盘电源再锁屏 —— 应当停在锁屏界面，用键盘重新连上后自动解开；'
+Write-Host '    1) 用 Win+L 锁屏。满足所选条件时，选中开锁磁贴，按空格或点击箭头解锁。'
+Write-Host '    2) 设备模式下，断开所有触发设备后磁贴应消失。接收器要从 USB 口拔出。'
 Write-Host '    3) 看日志： %ProgramData%\BtwuUnlock\agent.log 和 credprov.log'
 Write-Host ''
 Write-Host '  日常命令（任意权限的 PowerShell，用完整路径或把安装目录加进 PATH）：'

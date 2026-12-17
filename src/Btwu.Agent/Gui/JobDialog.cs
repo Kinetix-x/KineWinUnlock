@@ -43,6 +43,7 @@ sealed class JobDialog : Form
         _start = start;
 
         Text = title;
+        Icon = StatusView.AppIcon;
 
         // Same rule as the two other windows: hand-written sizes are not DPI-scaled, so they go
         // through Ui.Px, and every row is sized by its content. This dialog had fixed heights
@@ -135,8 +136,8 @@ sealed class JobDialog : Form
         if (_finished || _process is null) return;
 
         var answer = MessageBox.Show(this,
-            "任务还在运行。现在关掉窗口不会终止它——它会在后台继续。\n\n要关闭这个窗口吗？",
-            "Btwu", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
+            "任务将在后台继续。关闭窗口？",
+            "KineWinUnlock", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes) e.Cancel = true;
     }
 
@@ -152,7 +153,7 @@ sealed class JobDialog : Form
         }
 
         _process = process;
-        _summary.Text = $"正在运行（pid {process.Id}）…";
+        _summary.Text = "正在运行…";
         _tail.Start();
     }
 
@@ -241,9 +242,9 @@ sealed class JobDialog : Form
         Pump();
 
         if (exitCode is null)
-            _summary.Text = "任务没有留下结束标记——可能被强制结束（安装程序会停掉所有 btwu 进程）。详见上面的输出。";
+            _summary.Text = "任务意外中断。";
         else if (exitCode == 0)
-            _summary.Text = "完成（退出码 0）";
+            _summary.Text = "已完成";
         else
             _summary.Text = $"结束，但有错误（退出码 {exitCode}）";
 
@@ -283,6 +284,6 @@ sealed record JobResult(bool Finished, int? ExitCode, string? LogPath)
 
     /// <summary>How to describe this in one line, for the caller's status bar.</summary>
     public string Describe() => !Finished
-        ? "没有拿到结束标记"
+        ? "未完成"
         : ExitCode == 0 ? "成功" : $"退出码 {ExitCode}";
 }

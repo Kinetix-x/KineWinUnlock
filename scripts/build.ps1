@@ -1,6 +1,6 @@
 ﻿#requires -version 5.1
 <#
-  构建 Btwu 全工程：原生凭据提供程序（x64）+ .NET agent。
+  构建 KineWinUnlock 全工程：原生凭据提供程序（x64）+ .NET agent。
 
   这里刻意不走 vcvars64.bat，而是自己定位 MSVC 与 Windows SDK 并组装 INCLUDE/LIB。
   原因有两个：
@@ -176,7 +176,7 @@ if (-not $SkipManaged) {
     }
     if ($null -eq $dotnet) { throw '没找到 dotnet。请安装 .NET 10 SDK。' }
 
-    & $dotnet.Source build (Join-Path $root 'Btwu.sln') -c $Configuration -v minimal --nologo
+    & $dotnet.Source build (Join-Path $root 'KineWinUnlock.sln') -c $Configuration -v minimal --nologo
     if ($LASTEXITCODE -ne 0) { throw "dotnet build 失败（退出码 $LASTEXITCODE）" }
 
     Write-Step '发布 agent 到 dist\app（安装脚本会把它拷进 Program Files）'
@@ -184,7 +184,7 @@ if (-not $SkipManaged) {
     & $dotnet.Source publish (Join-Path $root 'src\Btwu.Agent\Btwu.Agent.csproj') `
         -c $Configuration -o $appOut -v minimal --nologo
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish 失败（退出码 $LASTEXITCODE）" }
-    Write-Ok (Join-Path $appOut 'btwu.exe')
+    Write-Ok (Join-Path $appOut 'KineWinUnlock.exe')
 }
 
 if (Test-Path (Join-Path $nativeOut 'BtwuCredProv.dll')) {

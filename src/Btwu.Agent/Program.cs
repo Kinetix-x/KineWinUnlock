@@ -81,38 +81,23 @@ static class Program
     static void Usage()
     {
         Console.WriteLine("""
-            btwu - 蓝牙在场免密解锁（Windows）
+            KineWinUnlock <命令> [选项]
 
-            日常使用
-              btwu gui                        打开图形管理面板（绿色版里双击快捷方式走的就是这个）
-              btwu list                       列出已配对的蓝牙设备，并标注每台的 HID 身份
-              btwu monitor [--minutes N] [--all]
-                                            观察连接状态跃迁，用来测你那只键盘的休眠断连时长
-              btwu enroll [--user NAME] [--domain NAME] [--device INDEX|NAME]...
-                          [--require-hid Keyboard|Hid|Any] [--force]
-                                            绑定触发设备并录入账户口令（DPAPI 加密保存）
-                                            默认只接受 HID 键盘；手机/耳机/手环会被拒绝
-              btwu run                        常驻：持续发布在场状态（默认只解锁不锁屏；LockOnAbsence=true 才锁屏）
-              btwu tray                       同上，但带托盘图标（开机自启用的就是这个）
-              btwu lock                       立即锁屏
-            诊断
-              btwu status                     当前在场状态与解锁判定
-              btwu doctor                     全链路自检（注册、ACL、agent、设备）
-              btwu verify [--compare]         把保管的口令喂给 LSA 验证，确认序列化打包与口令都正确
-              btwu unlock-probe [--apply] [--log PATH]
-                                              复现锁屏按回车那一次提交，逐个试登录名形式与消息类型，
-                                              找出 LSA 真正接受的那一个（需要管理员；--apply 直接采用；
-                                              --log 让工具自己把输出写成 UTF-8 文件）
-              btwu pause --minutes N          暂时停用免密解锁（锁屏不再提供免密磁贴，密码/PIN 照常；
-                                              N 分钟后自动恢复）—— 要真正走开时用它
-              btwu resume                     恢复免密解锁
-              btwu disable-cp                 停用凭据提供程序（应急开关，锁屏立刻恢复原样）
-              btwu enable-cp                  重新启用凭据提供程序
-              btwu autosubmit on|off          解锁方式：on=全自动（Win+L 直接回桌面），
-                                              off=回车模式（默认，锁屏 UI 照常显示，回车即解锁）
-            安装（需要管理员）
-              btwu install-cp [--dll PATH]    把凭据提供程序装进 System32 并注册
-              btwu uninstall-cp               注销并删除凭据提供程序
+              gui                          管理面板
+              list [--ids]                 设备列表
+              monitor [--minutes N] [--all] 监控连接
+              enroll [--user NAME] [--domain NAME] [--device INDEX|NAME]...
+                     [--require-hid Keyboard|Hid|Any] [--force]
+              run | tray                   后台运行或显示托盘
+              lock                         立即锁屏
+              status | doctor              状态或自检
+              verify [--compare]           验证口令
+              unlock-probe [--apply] [--log PATH]  诊断登录，--apply 保存结果
+              pause --minutes N | resume   暂停或恢复解锁
+              disable-cp | enable-cp       停用或启用登录组件
+              autosubmit on|off            设备模式自动提交，默认关闭
+              install-cp [--dll PATH]      安装登录组件（管理员）
+              uninstall-cp                 卸载登录组件（管理员）
 
             数据目录: %ProgramData%\BtwuUnlock
             """);
@@ -132,7 +117,7 @@ static class Program
         var devices = await DeviceInventory.ListAsync();
         var cfg = AppConfig.Load();
         var showIds = args.Contains("--ids");
-        Console.WriteLine($"{devices.Count} 个已配对蓝牙设备:");
+        Console.WriteLine($"{devices.Count} 个可选设备:");
         for (var i = 0; i < devices.Count; i++)
         {
             Console.WriteLine(devices[i].ToLine(i));
@@ -142,7 +127,7 @@ static class Program
         Console.WriteLine();
         Console.WriteLine("  * 可作触发设备     ~ 是输入外设但不是键盘     （空）不是输入设备");
         Console.WriteLine($"  当前要求: {HidGate.RequirementText(cfg.RequiredHidKind)}");
-        Console.WriteLine("  判定来自 Windows 自己的 PnP 树，按蓝牙地址精确匹配——手机/耳机/手环不会命中。");
+        Console.WriteLine("  USB 接收器、扩展坞和显示器按设备实例匹配。通过命令行绑定时使用 --require-hid Any。");
         return 0;
     }
 
@@ -151,6 +136,7 @@ static class Program
     static async Task<int> MonitorAsync(string[] args)
     {
         var minutes = ArgInt(args, "--minutes") ?? 30;
+        if (minutes <= 0 || minutes > (uint.MaxValue - 1) / 60000) return 1;
         var all = args.Contains("--all");
         var cfg = AppConfig.Load();
 
@@ -158,13 +144,10 @@ static class Program
         {
             var devices = await DeviceInventory.ListAsync();
             cfg.Triggers = devices.Select(TriggerDevice.From).ToList();
-            Console.WriteLine($"(观察全部 {cfg.Triggers.Count} 个已配对设备)");
+            Console.WriteLine($"(观察全部 {cfg.Triggers.Count} 个可选设备)");
         }
         Console.WriteLine($"触发判定要求: {HidGate.RequirementText(cfg.RequiredHidKind)}");
-        Console.WriteLine("（所有设备的状态跃迁都会打印；只有通过身份闸门的设备才会改变在场判定）");
-        Console.WriteLine("  设备断开/连上的那一行是**发布给锁屏的严格事实**：断开就意味着免密解锁立刻失效，");
-        Console.WriteLine($"  不等宽限期。下面的『在场判定』则要等 GraceSeconds（当前 {cfg.GraceSeconds}s）去抖，");
-        Console.WriteLine("  它只决定**何时锁屏**，不会让锁屏继续放行。");
+        Console.WriteLine($"断开即停止授权。离开锁屏宽限期 {cfg.GraceSeconds} 秒。");
         Console.WriteLine();
 
         var monitor = new PresenceMonitor(cfg);
@@ -175,8 +158,10 @@ static class Program
         var stats = new Dictionary<string, (int Disconnects, TimeSpan Disconnected, DateTime? Since)>();
         monitor.DeviceEvent += e =>
         {
-            var name = e[..e.IndexOf(" ->", StringComparison.Ordinal)];
-            var connected = e.EndsWith("connected", StringComparison.Ordinal);
+            var split = e.LastIndexOf(" -> ", StringComparison.Ordinal);
+            if (split < 0) return;
+            var name = e[..split];
+            var connected = e[(split + 4)..] == "connected";
             if (!stats.TryGetValue(name, out var s)) s = (0, TimeSpan.Zero, null);
             if (connected && s.Since is { } since)
             {
@@ -197,7 +182,7 @@ static class Program
         Console.WriteLine($"观察 {minutes} 分钟，到 {deadline:HH:mm:ss}（Ctrl+C 提前结束）");
         foreach (var line in monitor.DeviceSummaries()) Console.WriteLine($"  {line}");
         Console.WriteLine();
-        try { await Task.Delay(Timeout.Infinite, cts.Token); }
+        try { await Task.Delay(TimeSpan.FromMinutes(minutes), cts.Token); }
         catch (OperationCanceledException) { }
 
         await monitor.DisposeAsync();
@@ -223,20 +208,20 @@ static class Program
     {
         var cfg = AppConfig.Load();
         var devices = await DeviceInventory.ListAsync();
-        if (devices.Count == 0) { Console.Error.WriteLine("没有找到已配对的蓝牙设备"); return 1; }
+        if (devices.Count == 0) { Console.Error.WriteLine("没有找到蓝牙和已接入的外设"); return 1; }
 
         var wanted = ArgList(args, "--device");
         var selected = new List<DeviceItem>();
         foreach (var w in wanted)
         {
-            var match = await DeviceInventory.ResolveAsync(w);
-            if (match is null) { Console.Error.WriteLine($"没有已配对设备匹配 '{w}'"); return 1; }
+            var match = DeviceInventory.Resolve(devices, w);
+            if (match is null) { Console.Error.WriteLine($"没有唯一匹配的设备，请用列表序号或完整 ID '{w}'"); return 1; }
             selected.Add(match);
         }
 
         if (selected.Count == 0)
         {
-            Console.WriteLine($"{devices.Count} 个已配对蓝牙设备:");
+            Console.WriteLine($"{devices.Count} 个可选设备:");
             for (var i = 0; i < devices.Count; i++) Console.WriteLine(devices[i].ToLine(i));
             Console.Write("把哪些设备绑成触发设备？(逗号分隔序号，例如 0,3): ");
             foreach (var part in (Console.ReadLine() ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -279,9 +264,7 @@ static class Program
             if (!args.Contains("--force"))
             {
                 Console.Error.WriteLine();
-                Console.Error.WriteLine("这是为了保护你：这类设备（手机、耳机、手环、音箱、另一台电脑）不能");
-                Console.Error.WriteLine("证明你人在机器旁边，用它们当触发等于把解锁交给一个放在桌上的东西。");
-                Console.Error.WriteLine("换一只蓝牙键盘，或者 --require-hid Any 显式关掉检查。");
+                Console.Error.WriteLine("请更换设备，或用 --require-hid Any 允许非键盘外设。");
                 return 3;
             }
             Console.Error.WriteLine("（已指定 --force，继续绑定）");
@@ -300,35 +283,9 @@ static class Program
 
         Console.WriteLine();
         Console.WriteLine($"自动解锁使用的账户: {AccountIdentity.Describe(user, domain)}");
-        if (detected.Domain == AccountIdentity.MicrosoftAccountDomain
-            && explicitUser is null && explicitDomain is null)
-        {
-            var identity = AccountIdentity.InternetIdentity();
-            Console.WriteLine($"  这是 Windows 自己说的：NetUserGetInfo(24) 的 InternetIdentity="
-                              + $"{identity.IsInternetIdentity}，provider='{identity.ProviderName}'。");
-            Console.WriteLine($"  登录地址取自 Windows 登记的身份（{AccountIdentity.IdentityRegistryKey}）。");
-            Console.WriteLine("  必须用 MicrosoftAccount\\<登录地址> 这种形式：本机也有一个同名的本地账户，");
-            Console.WriteLine("  但那个账户的口令由 Windows 自己管（net user 会显示「需要密码: No」），");
-            Console.WriteLine("  把 Microsoft 账户口令喂给它只会得到 STATUS_LOGON_FAILURE，而且和「没有这个账户」");
-            Console.WriteLine("  报的是同一个错误，从外面完全分不出来。");
-            // 这里原来写的是作者本机的账户地址与用户名当例子。它会被编译进二进制，随包发给所有人——
-            // 一句「解释」把作者的账号泄漏给了每个下载者。例子用运行时的变量就够，既准确又不带个人信息。
-            Console.WriteLine($"  两者是不同的主体：同一台机器上 MicrosoftAccount\\{user} 与本机同名的本地账户"
-                              + "解析出的 SID 并不相同。");
-        }
-
-        // 注册表里有微软邮箱、而本机账户其实是本地账户 —— 这是 2026-10-15 那位用户录错形式的全部原因。
-        // 默认形式已经不会被它带偏了（AccountIdentity 会先去问 Windows），但用户手里可能还留着那份
-        // 用 --user/--domain 写死的旧配置，所以这里仍然要说一句。
         var stale = AccountIdentity.StaleIdentityWarning();
-        if (stale is not null)
-        {
-            Console.WriteLine();
-            Console.WriteLine($"！注意: {stale}");
-            Console.WriteLine("  （本工具的默认形式不会用它；但如果你手工传了 --domain MicrosoftAccount，就是在用它。）");
-        }
-        Console.WriteLine("口令会用 DPAPI（machine scope）加密后存盘，凭据提供程序在锁屏界面复用它。");
-        Console.WriteLine("这意味着：本机管理员可以解密它。做不到既全自动又不存口令。");
+        if (stale is not null) Console.WriteLine(stale);
+        Console.WriteLine("账户口令由 DPAPI 加密保存，本机管理员可以解密。");
         var password = ReadPassword($"请输入 {user} 的账户口令（不是 PIN）: ");
         if (password.Length == 0) { Console.Error.WriteLine("口令为空——中止"); return 1; }
         if (ReadPassword("再输一次确认: ") != password) { Console.Error.WriteLine("两次输入不一致——中止"); return 1; }
@@ -375,7 +332,7 @@ static class Program
             Console.Error.WriteLine("  · 机器离线且从没在线登录过这个账户，本地没有可校验的口令副本；");
             Console.Error.WriteLine("  · 改过 Windows 口令之后没同步过来。");
             Console.Error.WriteLine();
-            Console.Error.WriteLine("重跑 btwu enroll 再输一次（**不要**手工传 --user/--domain，让工具去问 Windows）。");
+            Console.Error.WriteLine("重跑 KineWinUnlock enroll 再输一次（不要手工传 --user/--domain，让工具去问 Windows）。");
             Console.Error.WriteLine("确有把握（例如账户锁定、域控不可达）可以加 --force 跳过一次校验。");
             return 4;
         }
@@ -384,10 +341,10 @@ static class Program
         {
             Console.WriteLine();
             Console.WriteLine($"！口令被 Windows 拒绝（0x{check.Win32Error:X8}），但指定了 --force，照常保存。");
-            Console.WriteLine("  装好之后 btwu verify 还会再问一次。");
+            Console.WriteLine("  装好之后 KineWinUnlock verify 还会再问一次。");
         }
 
-        // 「Windows 接受了」只证明这是一份**有效凭据**，没证明它是**本机这个人的**凭据 ——
+        // 「Windows 接受了」只证明这是一份有效凭据，没证明它是本机这个人的凭据 ——
         // LogonUser 只要账户名与口令对就成功，而锁屏要解锁的是会话的那个主体。
         // 输成另一个账户（例如顺手输了自己在别的账户上的口令）会安静地存下去，然后在锁屏上永远失败。
         if (check.Success && !AccountIdentity.IsSessionAccount(user, domain))
@@ -396,12 +353,12 @@ static class Program
             Console.Error.WriteLine();
             Console.Error.WriteLine($"！Windows 接受了这个口令，但它属于 {user} @ {domain}，"
                                     + $"而本机登录的账户是 {sessionAccount.Domain}\\{sessionAccount.User}。");
-            Console.Error.WriteLine("  锁屏要解锁的是**本机登录的那个账户**，所以这份凭据在锁屏上用不上"
+            Console.Error.WriteLine("  锁屏要解锁的是本机登录的那个账户，所以这份凭据在锁屏上用不上"
                                     + "（按回车不会有反应，也不报任何错）。");
             if (!args.Contains("--force"))
             {
                 Console.Error.WriteLine();
-                Console.Error.WriteLine("没有保存，什么都没改。重跑 btwu enroll，**不要**手工传 --user/--domain。");
+                Console.Error.WriteLine("没有保存，什么都没改。重跑 KineWinUnlock enroll，不要手工传 --user/--domain。");
                 return 5;
             }
             Console.Error.WriteLine("  --force：照常保存。");
@@ -427,9 +384,9 @@ static class Program
                 : $"✗ 解析出的 SID 不是账户 SID：{sid} —— 没有保存，什么都没改。");
             Console.Error.WriteLine("  锁屏界面靠这个 SID 把凭据挂到用户磁贴上；挂不上时不只是「不解锁」，");
             Console.Error.WriteLine("  而是整个登录界面可能失去 UI，只能用 Windows Hello 进去。");
-            Console.Error.WriteLine("  请在**要解锁的那个账户**、未切换用户的交互会话里重跑 btwu enroll。");
+            Console.Error.WriteLine("  请在要解锁的那个账户、未切换用户的交互会话里重跑 KineWinUnlock enroll。");
             Console.Error.WriteLine("  （管理员提权仍是同一个用户的会话上下文，所以正常提权执行不会触发这一条。）");
-            Console.Error.WriteLine("  确有把握可以加 --force 强制保存，但请先用 btwu doctor 复核。");
+            Console.Error.WriteLine("  确有把握可以加 --force 强制保存，但请先用 KineWinUnlock doctor 复核。");
             return 3;
         }
         if (!sidUsable)
@@ -443,12 +400,13 @@ static class Program
         {
             Console.Error.WriteLine();
             Console.Error.WriteLine($"{Paths.CredentialFile} 写不进去——安装脚本已经把它的 ACL 收紧到 SYSTEM + Administrators。");
-            Console.Error.WriteLine("请用管理员身份运行 scripts\\enroll.ps1，或者在管理员 PowerShell 里重跑 btwu enroll。");
+            Console.Error.WriteLine("请用管理员身份运行 scripts\\enroll.ps1，或者在管理员 PowerShell 里重跑 KineWinUnlock enroll。");
             return 2;
         }
 
         cfg.Triggers = selected.Select(TriggerDevice.From).ToList();
         cfg.RequiredHidKind = required;
+        Paths.SetOneClick(false, "");
         cfg.UserName = user;
         cfg.Domain = domain;
         cfg.Save();
@@ -458,12 +416,12 @@ static class Program
         foreach (var d in selected) Console.WriteLine($"  - {d.Name} ({d.Kind}, {d.Identity.KindText})");
         Console.WriteLine($"身份闸门: {HidGate.RequirementText(required)}");
         Console.WriteLine($"登录名:   {user} @ {domain}   （喂给 LSA 的账户形式）");
-        Console.WriteLine($"账户 SID: {sid}   （锁屏用它把凭据挂到用户磁贴上）");
+        Console.WriteLine($"账户 SID: {sid}");
         Console.WriteLine($"配置:   {Paths.ConfigFile}");
         Console.WriteLine($"凭据:   {Paths.CredentialFile}");
         Console.WriteLine();
         Console.WriteLine("下一步：以管理员身份运行 scripts\\install.ps1（收紧凭据 ACL、注册凭据提供程序、");
-        Console.WriteLine("        设置开机自启），装完再跑 `btwu verify` 确认口令与序列化都没问题。");
+        Console.WriteLine("        设置开机自启），装完再跑 `KineWinUnlock verify` 确认口令与序列化都没问题。");
         return 0;
     }
 
@@ -477,9 +435,9 @@ static class Program
         ConsoleWindow.DetachForResidentMode();
 
         var cfg = AppConfig.Load();
-        if (cfg.Triggers.Count == 0)
+        if (!Paths.OneClick && cfg.Triggers.Count == 0)
         {
-            Log.Error("run: 还没有配置触发设备——先跑 `btwu enroll`。btwu run 退出。");
+            Log.Error("run: 还没有配置触发设备——先跑 `KineWinUnlock enroll`。KineWinUnlock run 退出。");
             return 1;
         }
         if (!CredentialStore.Exists)
@@ -501,21 +459,19 @@ static class Program
     static int Tray()
     {
         // 托盘从不往控制台写东西（Log.Echo 早就关了），所以它的控制台纯粹是个负担：
-        // 一个必须一直开着、而且一关进程就死的窗口。**无条件**交还出去，包括从终端启动的情况——
+        // 一个必须一直开着、而且一关进程就死的窗口。无条件交还出去，包括从终端启动的情况——
         // 这正是用户遇到的那个形态（agent 是在 Windows Terminal 里手动跑起来的）：
         // 那种情况下控制台是和 shell 共享的，「只在独占时脱离」的规则不会生效，窗口照样绑着进程。
         if (!ConsoleWindow.OwnsConsole)
         {
-            Console.WriteLine("btwu tray：正在脱离这个控制台——之后关闭本窗口不会结束后台 agent。");
-            Console.WriteLine("           想让它完全不占窗口：登录时注册的计划任务会自动拉起它，");
-            Console.WriteLine("           也可以在管理面板里点一次「保存」（它会顺手重启后台 agent）。");
+            Console.WriteLine("KineWinUnlock 已转入后台。");
         }
         ConsoleWindow.DetachForResidentMode(force: true);
 
         var cfg = AppConfig.Load();
-        if (cfg.Triggers.Count == 0)
+        if (!Paths.OneClick && cfg.Triggers.Count == 0)
         {
-            Log.Error("tray: 还没有配置触发设备——先跑 `btwu enroll`。btwu tray 退出。");
+            Log.Error("tray: 还没有配置触发设备——先跑 `KineWinUnlock enroll`。KineWinUnlock tray 退出。");
             return 1;
         }
         return TrayApp.Run(cfg);
@@ -527,21 +483,18 @@ static class Program
     {
         var cfg = AppConfig.Load();
         Console.WriteLine($"配置: {Paths.ConfigFile}");
-        Console.WriteLine($"  触发设备:      {string.Join(", ", cfg.Triggers.Select(t => t.Name))}");
+        Console.WriteLine(Paths.OneClick ? "  解锁方式:      无锁"
+            : $"  触发设备:      {string.Join(", ", cfg.Triggers.Select(t => t.Name))}");
         Console.WriteLine($"  账户:          {cfg.Domain}\\{cfg.UserName}");
         // 这个组合在结构上就不可能通过，而它的症状是「锁屏什么都不说、只是不解锁」，所以先说。
         if (AccountIdentity.IsImpossibleMsaForm(cfg.UserName, cfg.Domain))
-            Console.WriteLine("  ⚠ 这个形式不可能通过：本机账户不是 internet identity（见 btwu doctor）"
-                + " —— 锁屏会一直解锁失败且没有任何提示，重跑 enroll 即可");
-        // grace 只在 lockOnAbsence=true 时才有意义，所以不在一起打印——否则读的人会以为 45s 在起作用。
-        Console.WriteLine($"  lockOnAbsence: {cfg.LockOnAbsence}"
-            + (cfg.LockOnAbsence ? $"（设备离开超过 grace {cfg.GraceSeconds}s 就锁屏）" : "（关：只解锁不锁屏，锁屏交给 Windows）")
-            + $"   autoUnlock: {cfg.AutoUnlock}");
-        Console.WriteLine($"  unlockWindow:  {(cfg.UnlockWindowSeconds == 0 ? "0（只要在场就解锁）" : cfg.UnlockWindowSeconds + "s")}");
-
-        var credential = CredentialStore.TryLoad();
-        Console.WriteLine($"  保管的口令:    {(credential is null ? "未保存" : $"已保存（{credential.UserName}，{credential.Password.Length} 字符）")}");
-        Console.WriteLine($"  凭据提供程序:  {(Registration.IsRegistered ? "已注册" : "未注册")}");
+            Console.WriteLine("  账户类型不匹配，请重新录入。");
+        if (!Paths.OneClick && cfg.LockOnAbsence)
+            Console.WriteLine($"  离开锁屏:      {cfg.GraceSeconds} 秒");
+        if (!Paths.OneClick && cfg.UnlockWindowSeconds > 0)
+            Console.WriteLine($"  解锁时限:      {cfg.UnlockWindowSeconds} 秒");
+        Console.WriteLine($"  账户口令:      {(CredentialStore.Exists ? "已保存" : "未保存")}");
+        Console.WriteLine($"  登录组件:      {(Registration.IsRegistered ? "已注册" : "未注册")}");
 
         if (!PresenceChannel.TryRead(out var snapshot))
         {
@@ -555,23 +508,16 @@ static class Program
         // This value is the strict one - "is the trigger device connected right now" - because that is
         // the bit the credential provider gates an unlock on. The agent's GraceSeconds debounce is a
         // lock-side device and never reaches this line.
-        Console.WriteLine($"触发设备: {(snapshot.Present ? "已连接（在场）" : "未连接（不在场）")}，状态文件已写入 {age.TotalSeconds:F1}s 前");
-        if (snapshot.Present)
-            Console.WriteLine($"  已连接起始:  {new DateTime(snapshot.SinceTicks, DateTimeKind.Utc).ToLocalTime():HH:mm:ss}");
-        Console.WriteLine($"  状态文件:    {Paths.PresenceFile}");
-
+        if (!snapshot.OneClick)
+            Console.WriteLine($"连接状态: {(snapshot.Present ? "已连接" : "未连接")}");
+        Console.WriteLine($"最近更新: {age.TotalSeconds:F1} 秒前");
         var (unlock, reason) = PresenceChannel.Evaluate(snapshot, DateTime.UtcNow);
-        Console.WriteLine($"解锁判定: {(unlock ? "会立即自动解锁" : "不会解锁")} —— {reason}");
-
-        // The lock side has its own reason to stay quiet for a while after an unlock, and it is the
-        // one people notice ("I just unlocked, why did it lock itself?"), so it belongs here too.
-        var cooldownLeft = PresenceChannel.ReadUnlockCooldownUntil() - DateTime.UtcNow.Ticks;
-        Console.WriteLine(cooldownLeft > 0
-            ? $"锁屏判定: 暂不锁屏 —— 刚解锁过，还有 {cooldownLeft / TimeSpan.TicksPerSecond}s 的静默期" +
-              "（键盘休眠断连不会被当成离开）"
-            : cfg.LockOnAbsence
-                ? "锁屏判定: 正常 —— 设备离开超过宽限期就会锁屏"
-                : "锁屏判定: 本工具不会主动锁屏（lockOnAbsence=false）—— 合盖/超时/Win+L 由 Windows 决定");
+        Console.WriteLine($"解锁条件: {(unlock ? "满足" : reason)}");
+        if (!Paths.OneClick && cfg.LockOnAbsence)
+        {
+            var remaining = PresenceChannel.ReadUnlockCooldownUntil() - DateTime.UtcNow.Ticks;
+            if (remaining > 0) Console.WriteLine($"暂停锁屏: {remaining / TimeSpan.TicksPerSecond} 秒");
+        }
         return 0;
     }
 
@@ -580,7 +526,7 @@ static class Program
     static async Task<int> DoctorAsync()
     {
         var problems = 0;
-        Console.WriteLine("btwu 自检");
+        Console.WriteLine("KineWinUnlock 自检");
         Console.WriteLine();
 
         var cfg = AppConfig.Load();
@@ -593,7 +539,7 @@ static class Program
         {
             Console.WriteLine("注：当前进程不是管理员，[2] 和 [3] 读不到 cred.bin（它的 ACL 只允许");
             Console.WriteLine("    SYSTEM 和 Administrators）。下面标 ? 的是「没法判断」，不是「不合格」。");
-            Console.WriteLine("    要看完整结果：以管理员身份重跑 btwu doctor。");
+            Console.WriteLine("    要看完整结果：以管理员身份重跑 KineWinUnlock doctor。");
             Console.WriteLine();
         }
 
@@ -624,15 +570,13 @@ static class Program
             problems++;
             Console.WriteLine($"  ✗ 配置里存的是 MicrosoftAccount\\{cfg.UserName}，但本机账户不是 internet identity"
                 + " —— 锁屏会永远解锁失败，而且不给任何提示。");
-            Console.WriteLine($"    修法: 重跑 {Environment.ProcessPath} enroll（**不要**传 --user/--domain）。");
+            Console.WriteLine($"    修法: 重跑 {Environment.ProcessPath} enroll（不要传 --user/--domain）。");
         }
 
         // The unlock mode is the second thing that changes what the lock screen looks like, so it is
         // printed next to the account form rather than buried in the details below.
-        Console.WriteLine(File.Exists(Paths.AutoSubmitFile)
-            ? $"解锁方式: 全自动 —— {Paths.AutoSubmitFile} 存在；凭据一被枚举就提交，Win+L 会直接回桌面"
-            : "解锁方式: 回车模式（默认）—— 锁屏显示原本的 UI，凭据是默认磁贴，按回车即免密解锁"
-              + $"（想全自动: btwu autosubmit on）");
+        Console.WriteLine(Paths.OneClick ? "解锁方式: 无锁"
+            : File.Exists(Paths.AutoSubmitFile) ? "解锁方式: 设备连接后自动提交" : "解锁方式: 设备连接后按键确认");
 
         var dwellLeft = PresenceChannel.ReadUnlockCooldownUntil() - DateTime.UtcNow.Ticks;
         if (dwellLeft > 0)
@@ -644,13 +588,13 @@ static class Program
         // stops "why is nothing unlocking" from being chased through the rest of the report.
         if (File.Exists(Paths.DisableCpFile))
             Console.WriteLine($"总开关:   ✗ 已停用 —— {Paths.DisableCpFile} 存在，凭据提供程序在所有场景都返回 0 个凭据");
-        // 看的是文件里那个**截止时刻**，不是文件在不在：`btwu resume` 是把值写成 0（不删文件），
+        // 看的是文件里那个截止时刻，不是文件在不在：`KineWinUnlock resume` 是把值写成 0（不删文件），
         // 所以「存在即暂停」会把已经恢复的状态报成暂停中。
         var suppressUntil = PresenceChannel.ReadSuppressUntil();
         if (suppressUntil > DateTime.UtcNow.Ticks)
             Console.WriteLine($"免密开关: · 暂时停用（到 "
                 + $"{new DateTime(suppressUntil, DateTimeKind.Utc).ToLocalTime():HH:mm:ss}）—— "
-                + $"锁屏不再提供免密磁贴，用密码/PIN 照常登录；btwu resume 立刻恢复");
+                + $"锁屏不再提供免密磁贴，用密码/PIN 照常登录；KineWinUnlock resume 立刻恢复");
         Console.WriteLine();
 
         // 1. 凭据提供程序
@@ -692,20 +636,16 @@ static class Program
         if (credential is null && CredentialStore.ExistsButUnreadable())
         {
             Console.WriteLine("    ? cred.bin 存在，但这个权限读不到它 —— 不是「没录过」。");
-            Console.WriteLine("      用管理员身份重跑 btwu doctor 才能检查这一项。");
+            Console.WriteLine("      用管理员身份重跑 KineWinUnlock doctor 才能检查这一项。");
         }
         else if (credential is null)
         {
             problems++;
-            Console.WriteLine("    ✗ cred.bin 不存在或解不开 —— 运行 btwu enroll");
+            Console.WriteLine("    ✗ cred.bin 不存在或解不开 —— 运行 KineWinUnlock enroll");
         }
         else
         {
-            Console.WriteLine($"    ✓ 口令可解密：账户 {credential.UserName}@{credential.DomainOrLocalMachine}，" +
-                              $"{credential.Password.Length} 字符");
-            // 能解开只说明 DPAPI 往返没问题，不说明这个口令就是账户当前的口令 ——
-            // 那件事只有 LogonUser 能回答，见 btwu verify。
-            Console.WriteLine("      （只证明 DPAPI 往返正常；口令是否等于账户当前口令要用 btwu verify 查）");
+            Console.WriteLine($"    ✓ 口令可解密，账户 {credential.UserName}@{credential.DomainOrLocalMachine}");
 
             // The name form decides which principal the password is offered to, and getting it wrong
             // fails identically to a wrong password - so check it on every run rather than leaving it
@@ -724,7 +664,7 @@ static class Program
                 Console.WriteLine($"      ✗ 账户形式不对：本机登录的是 Microsoft 账户 {signInAddress}，");
                 Console.WriteLine($"        存的是本地账户形式 {credential.UserName}@{credential.DomainOrLocalMachine}。");
                 Console.WriteLine("        两者在本机解析出的 SID 不同，是两个主体，口令不会被接受。");
-                Console.WriteLine("        修法：不带 --user/--domain 重跑 btwu enroll（管理员身份）。");
+                Console.WriteLine("        修法：不带 --user/--domain 重跑 KineWinUnlock enroll（管理员身份）。");
             }
 
             // The SID is a *different* thing from the name form, and a wrong one breaks the lock screen
@@ -745,7 +685,7 @@ static class Program
                 Console.WriteLine("        这是「身份」SID（Microsoft 账户的登录地址会解析成 S-1-11-96-…），");
                 Console.WriteLine("        不是 LogonUI 能挂凭据的账户 SID。它会让锁屏界面直接没有可用 UI");
                 Console.WriteLine("        （没有用户磁贴、没有密码框、没有 PIN，只有 Windows Hello 还能用）。");
-                Console.WriteLine("        修法：以管理员身份、不带 --user/--domain 重跑 btwu enroll。");
+                Console.WriteLine("        修法：以管理员身份、不带 --user/--domain 重跑 KineWinUnlock enroll。");
             }
             else if (!string.Equals(storedSid, interactiveSid, StringComparison.OrdinalIgnoreCase))
             {
@@ -756,7 +696,7 @@ static class Program
                 Console.WriteLine($"      ✗ 账户 SID {storedSid}");
                 Console.WriteLine($"        与当前交互用户的 SID {interactiveSid} 不一致。");
                 Console.WriteLine("        凭据提供程序只在两者相同时才提供凭据，所以现在锁屏不会免密解锁。");
-                Console.WriteLine("        修法：以这个用户的身份、管理员权限重跑 btwu enroll。");
+                Console.WriteLine("        修法：以这个用户的身份、管理员权限重跑 KineWinUnlock enroll。");
             }
             else
             {
@@ -764,14 +704,15 @@ static class Program
                 Console.WriteLine("        与当前交互用户一致 —— 锁屏可以把凭据挂到你的用户磁贴上。");
             }
         }
-        if (cfg.Triggers.Count == 0)
+        if (!Paths.OneClick && cfg.Triggers.Count == 0)
         {
             problems++;
-            Console.WriteLine("    ✗ 没有配置触发设备 —— 运行 btwu enroll");
+            Console.WriteLine("    ✗ 没有配置触发设备 —— 运行 KineWinUnlock enroll");
         }
         else
         {
-            Console.WriteLine($"    ✓ 触发设备: {string.Join(", ", cfg.Triggers.Select(t => t.Name))}");
+            Console.WriteLine(Paths.OneClick ? "    ✓ 无锁（仅本机锁屏）"
+                : $"    ✓ 触发设备: {string.Join(", ", cfg.Triggers.Select(t => t.Name))}");
         }
         if (!cfg.AutoUnlock)
         {
@@ -808,9 +749,9 @@ static class Program
             var age = DateTime.UtcNow - new DateTime(snapshot.HeartbeatTicks, DateTimeKind.Utc);
             if (age <= PresenceChannel.MaxAge)
             {
-                Console.WriteLine($"    ✓ 状态新鲜（{age.TotalSeconds:F1}s 前），触发设备已连接={snapshot.Present}");
+                Console.WriteLine($"    ✓ 状态新鲜（{age.TotalSeconds:F1}s 前），触发设备已连接={snapshot.Present}，无锁={snapshot.OneClick}");
             }
-            else if (snapshot.Present)
+            else if (snapshot.Available)
             {
                 // 这是真正要修的那种：文件还说着「在场」，心跳却停了。锁屏会拒绝解锁，
                 // 而且完全没有提示——用户只会看到「密码不正确」。
@@ -824,7 +765,7 @@ static class Program
                 // （锁屏对 present=0 本来就什么也不能做）。以前这里报「agent 没在运行」，
                 // 于是「带着键盘走开两小时」看起来和「agent 挂了」一模一样。
                 //
-                // 这一节不猜 agent 进程在不在：doctor 自己就是 btwu 进程，按名字查必然查到自己。
+                // 这一节不猜 agent 进程在不在：doctor 自己就是 KineWinUnlock 进程，按名字查必然查到自己。
                 // 真正的判据在下面第 5 节——那里读的是射频的当前状态，而不是历史记录。
                 Console.WriteLine($"    · 状态 {age.TotalMinutes:F0} 分钟没更新，最后写的是 present=0");
                 Console.WriteLine("      心跳在设备离开后不再重打时间戳，这是正常的（锁屏对 present=0 无事可做）。");
@@ -842,13 +783,19 @@ static class Program
         Console.WriteLine("[5] 触发设备当前连接状态与身份");
         try
         {
-            var devices = await DeviceInventory.ListAsync();
-            foreach (var trigger in cfg.Triggers)
+            var devices = Paths.OneClick ? new List<DeviceItem>() : await DeviceInventory.ListAsync();
+            if (Paths.OneClick) Console.WriteLine("    无锁模式不使用设备。");
+            foreach (var trigger in Paths.OneClick ? new List<TriggerDevice>() : cfg.Triggers)
             {
                 var live = devices.FirstOrDefault(d =>
                     string.Equals(d.Id, trigger.Id, StringComparison.OrdinalIgnoreCase));
                 if (live is null)
                 {
+                    if (DeviceNodes.IsPeripheral(trigger.Kind))
+                    {
+                        Console.WriteLine($"    - {trigger.Name}: 外设未接入，或设备实例已变化");
+                        continue;
+                    }
                     problems++;
                     Console.WriteLine($"    ✗ {trigger.Name}: 已不在配对列表里（删了配对或换了设备）");
                     continue;
@@ -882,7 +829,7 @@ static class Program
         Console.WriteLine();
 
         Console.WriteLine(problems == 0
-            ? "结论：各项检查通过。再跑一次 `btwu verify` 确认口令，然后 Win+L 实测一次。"
+            ? "结论：各项检查通过。再跑一次 `KineWinUnlock verify` 确认口令，然后 Win+L 实测一次。"
             : $"结论：{problems} 项需要处理（见上面的 ✗）。");
         return problems == 0 ? 0 : 1;
     }
@@ -902,7 +849,7 @@ static class Program
             }
             else
             {
-                Console.Error.WriteLine("cred.bin 不存在或解不开——先跑 btwu enroll");
+                Console.Error.WriteLine("cred.bin 不存在或解不开——先跑 KineWinUnlock enroll");
             }
             return 1;
         }
@@ -914,7 +861,7 @@ static class Program
         Console.WriteLine("两步都用 SECURITY_LOGON_TYPE.Network：和真正的解锁走同一套 MSV1_0 校验，");
         Console.WriteLine("但不需要 SeTcbPrivilege，所以普通权限就能跑，不需要管理员。");
         Console.WriteLine();
-        Console.WriteLine($"账户: {credential.UserName}@{domain}   口令 {credential.Password.Length} 字符");
+        Console.WriteLine($"账户: {credential.UserName}@{domain}");
         Console.WriteLine();
 
         // The name FORM is a first-class suspect, and nothing about a rejection points at it. If this
@@ -928,10 +875,10 @@ static class Program
             Console.WriteLine($"⚠ 账户形式可疑：本机登录的是 Microsoft 账户 {signInAddress}，");
             Console.WriteLine($"  但 cred.bin 里存的是本地账户形式 {credential.UserName}@{domain}。");
             Console.WriteLine("  这两种形式在本机解析出的 SID 并不相同（本地 SAM 是 S-1-5-21-...，");
-            Console.WriteLine("  Microsoft 账户是 S-1-11-96-...），是**两个不同的主体**。");
+            Console.WriteLine("  Microsoft 账户是 S-1-11-96-...），是两个不同的主体。");
             Console.WriteLine("  Microsoft 账户的口令由 Windows 自己管，本地同名账户的口令不是它");
             Console.WriteLine("  （net user 会显示「需要密码: No」），所以下面两步很可能都会失败——");
-            Console.WriteLine($"  而这不代表口令录错了。修法：不带 --user/--domain 重跑 btwu enroll，");
+            Console.WriteLine($"  而这不代表口令录错了。修法：不带 --user/--domain 重跑 KineWinUnlock enroll，");
             Console.WriteLine($"  它会自动改用 MicrosoftAccount\\{signInAddress}。");
             Console.WriteLine();
         }
@@ -965,7 +912,7 @@ static class Program
             Console.WriteLine($"    ❌ 否  0x{ground.Win32Error:X8}  {LogonProbe.ExplainWin32(ground.Win32Error)}");
         }
 
-        // 形式 B 只在形式 A 失败时才问（每失败一次都计入账户的失败计数）。形式 B 成功就是一个**确定的**
+        // 形式 B 只在形式 A 失败时才问（每失败一次都计入账户的失败计数）。形式 B 成功就是一个确定的
         // 诊断：口令没问题，错的是 cred.bin 里记的形式。
         if (probe.Alternate is not null)
         {
@@ -989,7 +936,7 @@ static class Program
         // 教训（2026-10-14）：这里原本写着「打包格式对错与消息类型无关」，并据此认为 [2] 通过
         // 就代表锁屏能过。实际上 [2] 与真实锁屏有三处不同，任何一处都能翻转结论：
         //     消息类型 msg=2 vs msg=7；登录类型 Network vs Interactive；认证包 MSV1_0 vs Negotiate。
-        // 要验证锁屏本身，请用 btwu unlock-probe —— 它复现的就是锁屏那一份提交。
+        // 要验证锁屏本身，请用 KineWinUnlock unlock-probe —— 它复现的就是锁屏那一份提交。
         // The package name matters: "MSV1_0" does not resolve on Windows 11 (see LogonProbe).
         //
         // Step 2 asks "is our packing right", so it has to run under a name form Windows accepts;
@@ -998,7 +945,7 @@ static class Program
         var lsaDomain = domain;
         if (probe.AlternateWins)
         {
-            Console.WriteLine($"    注：[2] 改用被 Windows 接受的**形式 B** 来测（{probe.AlternateUser} @ {probe.AlternateDomain}），");
+            Console.WriteLine($"    注：[2] 改用被 Windows 接受的形式 B 来测（{probe.AlternateUser} @ {probe.AlternateDomain}），");
             Console.WriteLine("    否则测到的是账户形式对不对，而不是打包对不对。");
             lsaUser = probe.AlternateUser!;
             lsaDomain = probe.AlternateDomain!;
@@ -1036,7 +983,7 @@ static class Program
         // produced a token. Nothing else needs to be guessed at or re-diagnosed.
         if (probe.AlternateWins)
         {
-            Console.WriteLine("⇒ 结论：口令没问题，错的是 cred.bin 里记的**账户形式**。");
+            Console.WriteLine("⇒ 结论：口令没问题，错的是 cred.bin 里记的账户形式。");
             Console.WriteLine($"   Windows 接受: {probe.AlternateUser} @ {probe.AlternateDomain}");
             Console.WriteLine($"   Windows 拒绝: {credential.UserName} @ {domain}");
             Console.WriteLine("   两者在本机是不同的主体 —— 本地 SAM 的 SID 是 S-1-5-21-…，");
@@ -1044,9 +991,9 @@ static class Program
             Console.WriteLine();
             Console.WriteLine($"   序列化打包（[2]，已改用形式 B 测）: {(packingOk ? "通过 ✅" : "被拒 ❌，打包还要再查")}");
             Console.WriteLine();
-            Console.WriteLine("   修法：以管理员身份、**不要**带 --user / --domain 重跑 btwu enroll。");
+            Console.WriteLine("   修法：以管理员身份、不要带 --user / --domain 重跑 KineWinUnlock enroll。");
             Console.WriteLine("   enroll 会从本机登记的 Microsoft 账户身份里读出登录地址，自动选对形式；");
-            Console.WriteLine("   重录之后再跑一次 btwu verify，那时 [1] 的形式 A 应当直接通过。");
+            Console.WriteLine("   重录之后再跑一次 KineWinUnlock verify，那时 [1] 的形式 A 应当直接通过。");
             return 1;
         }
 
@@ -1061,7 +1008,7 @@ static class Program
 
         if (ground.Success && !packingOk)
         {
-            Console.WriteLine("⚠️ 账户形式与口令都对，错的是**我们**：LogonUser 接受了它，但我们自己的");
+            Console.WriteLine("⚠️ 账户形式与口令都对，错的是我们：LogonUser 接受了它，但我们自己的");
             Console.WriteLine("   LsaLogonUser 打包被拒。这不是重新录入能解决的，重录只会把同一个正确答案再存一遍。");
             Console.WriteLine("   要查的是 LogonProbe.cs 的 BuildBlob / 消息类型 / 包名选择，或者订阅 CP 那边");
             Console.WriteLine("   BtwuCredProv.cpp 的打包，两边必须一致。请把这段输出保留下来。");
@@ -1080,7 +1027,7 @@ static class Program
         Console.WriteLine("     · 机器离线，且本地没有可校验的口令副本；");
         Console.WriteLine("     · 账户是 Entra ID / 域账户，本工具还没覆盖这种形式。");
         Console.WriteLine();
-        Console.WriteLine("   重跑： btwu enroll   （安装脚本收紧过 ACL，所以要用管理员身份）");
+        Console.WriteLine("   重跑： KineWinUnlock enroll   （安装脚本收紧过 ACL，所以要用管理员身份）");
         return 1;
     }
 
@@ -1098,7 +1045,7 @@ static class Program
     /// when the user presses Enter on our tile - and then repeats it for every plausible spelling of
     /// the account name, stopping at the first form LSA accepts.
     ///
-    /// Why this exists next to <c>btwu verify</c>:
+    /// Why this exists next to <c>KineWinUnlock verify</c>:
     ///
     ///   verify [2] drives LsaLogonUser with message type 2, logon type Network, package MSV1_0.
     ///   The lock screen submits message type 7, logon type Interactive, package Negotiate.
@@ -1164,7 +1111,7 @@ static class Program
             Console.Error.WriteLine("这条命令要驱动 LSA 完成一次真正的交互式登录，需要管理员权限");
             Console.Error.WriteLine("（LSA 要求 SeTcbPrivilege 与 SeIncreaseQuotaPrivilege，管理员持有它们但默认关闭）。");
             Console.Error.WriteLine();
-            Console.Error.WriteLine("请以管理员身份重跑： " + (apply ? "btwu unlock-probe --apply" : "btwu unlock-probe"));
+            Console.Error.WriteLine("请以管理员身份重跑： " + (apply ? "KineWinUnlock unlock-probe --apply" : "KineWinUnlock unlock-probe"));
             return 2;
         }
 
@@ -1178,7 +1125,7 @@ static class Program
             }
             else
             {
-                Console.Error.WriteLine("cred.bin 不存在或解不开——先跑 btwu enroll");
+                Console.Error.WriteLine("cred.bin 不存在或解不开——先跑 KineWinUnlock enroll");
             }
             return 1;
         }
@@ -1222,7 +1169,7 @@ static class Program
         Console.WriteLine("锁屏提交探针 —— 逐字复现「在磁贴上按回车」时 LogonUI 交给 LSA 的那一份提交，");
         Console.WriteLine("然后对每一种可能的登录名形式各重放一次，看 LSA 真正接受哪一个。");
         Console.WriteLine();
-        Console.WriteLine($"保管的账户: {credential.UserName} @ {credential.Domain}   口令 {credential.Password.Length} 字符");
+        Console.WriteLine($"保管的账户: {credential.UserName} @ {credential.Domain}");
         Console.WriteLine($"本会话用户: {machine}\\{localUser}");
         Console.WriteLine($"账户 SID  : {(credential.Sid.Length == 0 ? "(空 —— 锁屏挂不上磁贴)" : credential.Sid)}");
         Console.WriteLine();
@@ -1285,8 +1232,8 @@ static class Program
             Console.WriteLine($"❌ {attempts} 种形式全部被拒。");
             Console.WriteLine();
             Console.WriteLine("这说明问题不在「名字怎么写」，而在更下面一层。接着要查的是：");
-            Console.WriteLine("  · 口令本身对不对 —— 跑 btwu verify，它的 [1] 是让 Windows 自己回答；");
-            Console.WriteLine("  · 认证包不同：凭据提供程序用 Negotiate，而 btwu verify 的 [2] 用的是");
+            Console.WriteLine("  · 口令本身对不对 —— 跑 KineWinUnlock verify，它的 [1] 是让 Windows 自己回答；");
+            Console.WriteLine("  · 认证包不同：凭据提供程序用 Negotiate，而 KineWinUnlock verify 的 [2] 用的是");
             Console.WriteLine("    MICROSOFT_AUTHENTICATION_PACKAGE_V1_0。两者在 MSA 账户上不一定等价；");
             Console.WriteLine("  · 消息类型与该场景是否匹配（锁屏走 scenario 1，这里提交的是 msg=7）。");
             return 1;
@@ -1299,7 +1246,7 @@ static class Program
         if (credential.Sid.Length > 0 && winnerSid is not null &&
             !winnerSid.Equals(credential.Sid, StringComparison.OrdinalIgnoreCase))
         {
-            Console.WriteLine("     ⚠ 注意：这个主体和 cred.bin 里的账户 SID **不是同一个**。锁屏靠 SID 挂磁贴，");
+            Console.WriteLine("     ⚠ 注意：这个主体和 cred.bin 里的账户 SID 不是同一个。锁屏靠 SID 挂磁贴，");
             Console.WriteLine("       两者必须是同一主体，否则会退回「磁贴挂不上」那一类问题。");
         }
         Console.WriteLine();
@@ -1313,8 +1260,8 @@ static class Program
         }
 
         Console.WriteLine("修法：");
-        Console.WriteLine($"  1. 直接采用（不用重输口令）： btwu unlock-probe --apply");
-        Console.WriteLine($"  2. 重新录入（会再问一次口令）： btwu enroll --user \"{found.User}\" --domain \"{found.Domain}\"");
+        Console.WriteLine($"  1. 直接采用（不用重输口令）： KineWinUnlock unlock-probe --apply");
+        Console.WriteLine($"  2. 重新录入（会再问一次口令）： KineWinUnlock enroll --user \"{found.User}\" --domain \"{found.Domain}\"");
         Console.WriteLine();
 
         if (!apply) return 0;
@@ -1337,7 +1284,7 @@ static class Program
         Console.WriteLine($"     {found.User} @ {found.Domain}");
         Console.WriteLine($"     账户 SID 保持不变: {credential.Sid}");
         Console.WriteLine();
-        Console.WriteLine("   现在按 Win+L，然后按回车实测。");
+        Console.WriteLine("   现在按 Win+L，选中开锁磁贴后按空格实测。");
         Console.WriteLine("   再失败的话，先看 %ProgramData%\\BtwuUnlock\\credprov.log 的尾部。");
         return 0;
     }
@@ -1385,7 +1332,7 @@ static class Program
         Console.WriteLine($"  Credential Providers  已加入（名称: {Registration.ProviderName}）");
         Console.WriteLine();
         Console.WriteLine("生效时机：下一次锁屏/登录界面加载时。若锁屏界面正在显示，先解锁再锁一次。");
-        Console.WriteLine("卸载：btwu uninstall-cp（或 scripts\\uninstall.ps1）");
+        Console.WriteLine("卸载：KineWinUnlock uninstall-cp（或 scripts\\uninstall.ps1）");
         return 0;
     }
 
@@ -1456,7 +1403,7 @@ static class Program
                 File.WriteAllText(Paths.DisableCpFile, "");
                 Console.WriteLine($"已停用凭据提供程序：{Paths.DisableCpFile}");
                 Console.WriteLine("锁屏从此与本工具无关（返回 0 个凭据），PIN / 口令 / 指纹照常。");
-                Console.WriteLine("恢复： btwu enable-cp");
+                Console.WriteLine("恢复： KineWinUnlock enable-cp");
             }
             else if (File.Exists(Paths.DisableCpFile))
             {
@@ -1479,12 +1426,7 @@ static class Program
     /// <summary>
     /// Chooses between the two ways the credential provider can get the stored password into LSA.
     ///
-    ///   Enter mode (default) - the credential is offered as the lock screen's *selected tile* only.
-    ///                         Windows paints its normal sign-in UI (user tile, PIN, password box,
-    ///                         fingerprint) and pressing Enter, or clicking 解锁, submits the stored
-    ///                         password. Nothing is announced to LogonUI in advance, so there is no
-    ///                         state it can hang in if the credential turns out to be unusable.
-    ///
+    ///   Manual mode (default) requires a character key, Enter or the submit button.
     ///   Auto mode           - pbAutoLogonWithDefault is set, so LogonUI submits the moment it
     ///                         enumerates: a manual Win+L bounces straight back to the desktop with no
     ///                         keystroke at all. Safe only because the provider now validates the
@@ -1495,6 +1437,11 @@ static class Program
     /// </summary>
     static int SetAutoSubmit(bool enabled)
     {
+        if (enabled && Paths.OneClick)
+        {
+            Console.Error.WriteLine("无锁不能启用全自动提交。");
+            return 1;
+        }
         try
         {
             if (enabled)
@@ -1502,18 +1449,18 @@ static class Program
                 Directory.CreateDirectory(Paths.DataDir);
                 File.WriteAllText(Paths.AutoSubmitFile, "");
                 Console.WriteLine($"全自动模式：{Paths.AutoSubmitFile}");
-                Console.WriteLine("锁屏时不再需要回车，凭据一被枚举就直接提交。");
+                Console.WriteLine("锁屏时不再需要按键，凭据一被枚举就直接提交。");
             }
             else if (File.Exists(Paths.AutoSubmitFile))
             {
                 File.Delete(Paths.AutoSubmitFile);
-                Console.WriteLine("回车模式：凭据作为默认磁贴提供，按回车（或点「解锁」）提交。");
+                Console.WriteLine("按键模式：选中开锁磁贴后按字符键、空格或回车（或点「解锁」）提交。");
             }
             else
             {
-                Console.WriteLine("本来就是回车模式（默认）");
+                Console.WriteLine("本来就是按键模式（默认）");
             }
-            Console.WriteLine("下一步：按一次 Win+L 实测；若锁屏出现任何异常，先跑 btwu disable-cp。");
+            Console.WriteLine("下一步：按一次 Win+L 实测；若锁屏出现任何异常，先跑 KineWinUnlock disable-cp。");
             return 0;
         }
         catch (Exception ex)
@@ -1665,7 +1612,7 @@ static class Program
         if (Console.IsInputRedirected)
             throw new InvalidOperationException(
                 "录入口令需要真实控制台：口令是按字符读取且不回显的，无法从管道读。" +
-                "请在交互式窗口里直接运行 btwu enroll。");
+                "请在交互式窗口里直接运行 KineWinUnlock enroll。");
 
         Console.Write(prompt);
         var sb = new StringBuilder();

@@ -127,57 +127,6 @@ static class Ui
         return row;
     }
 
-    /// <summary>Wrapping explanatory paragraph.</summary>
-    public static Label Note(string text) => new()
-    {
-        Text = text,
-        AutoSize = true,
-        ForeColor = SystemColors.GrayText,
-        Margin = new Padding(Px(2), Px(6), Px(2), 0),
-        MaximumSize = new Size(Px(1200), 0),
-    };
-
-    /// <summary>
-    /// A control with an explanation underneath, as one cell of a settings row.
-    ///
-    /// <b>Why a TableLayoutPanel and not a FlowLayoutPanel.</b> This started as a TopDown
-    /// FlowLayoutPanel, and a hint that wrapped to two lines was measured as one - the row then came
-    /// out one line short and the next section's title landed on top of the current one's bottom
-    /// border (visible in the settings page, and only on the rows whose hint wrapped). A
-    /// TableLayoutPanel measures a child against the column's width, so a wrapping label reports the
-    /// height it will actually occupy.
-    /// </summary>
-    public static TableLayoutPanel Hint(Control control, string hint)
-    {
-        var cell = new TableLayoutPanel
-        {
-            ColumnCount = 1,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Dock = DockStyle.Fill,
-            Margin = new Padding(0, Px(4), 0, Px(4)),
-        };
-        cell.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-
-        // A text box should use the whole column; anything else keeps its own width, because a
-        // stretched spin box or combo box looks like a mistake rather than a decision.
-        control.Dock = control is TextBox ? DockStyle.Fill : DockStyle.Left;
-        control.Margin = new Padding(0, 0, 0, Px(2));
-        cell.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        cell.Controls.Add(control, 0, 0);
-
-        if (hint.Length > 0)
-        {
-            var note = Note(hint);
-            note.Dock = DockStyle.Fill;
-            cell.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            cell.Controls.Add(note, 0, 1);
-        }
-
-        cell.RowCount = cell.RowStyles.Count;
-        return cell;
-    }
-
     /// <summary>
     /// A titled box whose height comes from its content.
     ///

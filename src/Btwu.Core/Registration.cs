@@ -19,7 +19,7 @@ public static class Registration
 {
     // {B7C4E1A2-3D58-4F61-8A9E-2C7B5D40E913}
     public static readonly Guid ProviderClsid = new("B7C4E1A2-3D58-4F61-8A9E-2C7B5D40E913");
-    public const string ProviderName = "Btwu 蓝牙在场解锁";
+    public const string ProviderName = "KineWinUnlock";
     public const string DllFileName = "BtwuCredProv.dll";
 
     const string ProvidersKeyPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Authentication\Credential Providers";

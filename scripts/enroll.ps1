@@ -1,10 +1,10 @@
 ﻿#requires -version 5.1
 <#
-  Btwu 录入口令脚本 —— 需要管理员权限。
+  KineWinUnlock 录入口令脚本 —— 需要管理员权限。
 
   单独用它的场景：安装时跳过了录入（-SkipEnroll），或者以后想换设备/换口令。
-  它会跑一遍 btwu enroll，然后把 cred.bin 的 ACL 收紧到 SYSTEM + Administrators，
-  这是 btwu enroll 自己做不到的一步（它跑在普通权限下时没有权限改 ACL）。
+  它会跑一遍 KineWinUnlock enroll，然后把 cred.bin 的 ACL 收紧到 SYSTEM + Administrators，
+  这是 KineWinUnlock enroll 自己做不到的一步（它跑在普通权限下时没有权限改 ACL）。
 
   用法示例：
     powershell -ExecutionPolicy Bypass -File scripts\enroll.ps1
@@ -55,14 +55,14 @@ function Set-CredentialAcl([string]$file) {
     return $true
 }
 
-$agentExe = Join-Path $installDir 'btwu.exe'
+$agentExe = Join-Path $installDir 'KineWinUnlock.exe'
 if (-not (Test-Path $agentExe)) {
-    $staged = Join-Path $root 'dist\app\btwu.exe'
+    $staged = Join-Path $root 'dist\app\KineWinUnlock.exe'
     if (Test-Path $staged) {
         Write-Warn "还没安装到 $installDir，改用构建产物 $staged"
         $agentExe = $staged
     } else {
-        throw "没有找到 btwu.exe。请先运行 scripts\build.ps1，或者 scripts\install.ps1。"
+        throw "没有找到 KineWinUnlock.exe。请先运行 scripts\build.ps1，或者 scripts\install.ps1。"
     }
 }
 

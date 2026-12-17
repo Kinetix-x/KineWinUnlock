@@ -1,6 +1,6 @@
 ﻿#requires -version 5.1
 <#
-  Btwu 卸载脚本 —— 必须以管理员身份运行。
+  KineWinUnlock 卸载脚本 —— 必须以管理员身份运行。
 
   按顺序回滚安装脚本做的每一件事：
     1. 结束正在运行的 agent 并注销计划任务；
@@ -11,8 +11,8 @@
   开关：
     -RemoveData   直接删掉数据目录，不询问（图形面板走这条，它自己会先确认）
     -KeepData     直接保留数据目录，不询问
-    -KeepPid LIST 逗号分隔的进程号，这些 btwu 进程不会被停掉。
-                  图形面板调用时必须传：调用它的窗口本身就是 btwu.exe。
+    -KeepPid LIST 逗号分隔的进程号，这些 KineWinUnlock 进程不会被停掉。
+                  图形面板调用时必须传：调用它的窗口本身就是 KineWinUnlock.exe。
 
   卸载是幂等的：没装过也能跑，不会报错。
 #>
@@ -42,7 +42,7 @@ function Write-Ok([string]$text) { Write-Host "    $text" -ForegroundColor Green
 function Write-Note([string]$text) { Write-Host "    $text" -ForegroundColor Gray }
 function Write-Warn([string]$text) { Write-Host "    $text" -ForegroundColor Yellow }
 
-Write-Host 'Btwu —— 卸载' -ForegroundColor White
+Write-Host 'KineWinUnlock —— 卸载' -ForegroundColor White
 
 $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
 $isAdmin = (New-Object System.Security.Principal.WindowsPrincipal($identity)).IsInRole(
@@ -60,7 +60,9 @@ foreach ($part in ($KeepPid -split '[,\s]+')) {
     if ([int]::TryParse($part, [ref]$value)) { $keep += $value }
 }
 
-Get-Process -Name 'btwu' -ErrorAction SilentlyContinue | ForEach-Object {
+Get-Process -Name 'KineWinUnlock','btwu' -ErrorAction SilentlyContinue | ForEach-Object {
+        # Only stop installed copies. Leave other builds and unrelated processes alone.
+        if (!$_.Path -or (Split-Path -Parent $_.Path) -ne $installDir) { return }
     if ($keep -contains $_.Id) {
         Write-Note "保留 pid $($_.Id)（调用方指定的卸载进程/管理面板）"
         return
@@ -80,7 +82,8 @@ if ($null -ne $task) {
 # ------------------------------------------------------------------- 注销凭据提供程序
 
 Write-Step '注销凭据提供程序'
-$installedAgent = Join-Path $installDir 'btwu.exe'
+$installedAgent = Join-Path $installDir 'KineWinUnlock.exe'
+if (!(Test-Path $installedAgent)) { $installedAgent = Join-Path $installDir 'btwu.exe' }
 if (Test-Path $installedAgent) {
     & $installedAgent uninstall-cp
     if ($LASTEXITCODE -ne 0) { Write-Warn 'uninstall-cp 返回非零，请检查上面的输出' }
@@ -118,7 +121,7 @@ if (Test-Path $installDir) {
     } catch {
         Write-Warn "删除失败: $($_.Exception.Message)"
         Write-Warn "如果这个卸载是从 $installDir 里启动的（图形面板就在那儿），
-    那么正在运行的 btwu.exe 会锁住它——脚本改不了自己正在跑的那个 exe。"
+    那么正在运行的 KineWinUnlock.exe 会锁住它——脚本改不了自己正在跑的那个 exe。"
         Write-Warn '从绿色版文件夹（解压出来的那个目录）里再跑一次本脚本，就能删干净。'
     }
 } else {

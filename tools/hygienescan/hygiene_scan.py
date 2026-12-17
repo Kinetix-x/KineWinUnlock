@@ -11,7 +11,7 @@ patterns.txt 格式：每行 `待查文本 = 说明`，`#` 开头是注释。
 
 用法：
 
-    python tools\\hygienescan\\hygiene_scan.py dist\\Btwu-1.0.0-win-x64
+    python tools\\hygienescan\\hygiene_scan.py dist\\KineWinUnlock-2.0.0-win-x64
     python tools\\hygienescan\\hygiene_scan.py . --patterns my-patterns.txt
     # 退出码 0 = 干净；1 = 有命中（拿来当发布门禁就行）
 

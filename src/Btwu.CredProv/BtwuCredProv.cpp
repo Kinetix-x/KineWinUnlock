@@ -1,4 +1,4 @@
-// BtwuCredProv - Bluetooth presence credential provider for Windows.
+// KineWinUnlock credential provider for Windows.
 //
 // Replaces the "type your PIN" step at the lock screen with "the paired Bluetooth keyboard is
 // connected". Registered as a credential provider, it runs inside LogonUI as SYSTEM.
@@ -42,6 +42,9 @@
 #include <credentialprovider.h>
 #include <ntsecapi.h>
 #include <shlwapi.h>
+#include <shlguid.h>
+#include <memory>
+#include "TileLogo.h"
 #include <wincrypt.h>
 #include <dpapi.h>
 
@@ -213,55 +216,27 @@ namespace
         std::wstring Domain;
         std::wstring Password;
         std::wstring Sid;
+
+        ~StoredCredential()
+        {
+            if (!Password.empty()) SecureZeroMemory(&Password[0], Password.size() * sizeof(wchar_t));
+        }
     };
 
-    // Hand-rolled UTF-8 -> UTF-16 so the build does not depend on the SDK's MultiByteToWideChar
-    // overload set, which is ambiguous with wide output buffers in some configurations.
-    std::wstring Utf8ToWide(const std::string& text)
+    struct Plaintext
     {
-        std::wstring result;
-        result.reserve(text.size());
-
-        size_t i = 0;
-        while (i < text.size())
+        DATA_BLOB Data{};
+        ~Plaintext()
         {
-            const unsigned char lead = static_cast<unsigned char>(text[i]);
-            unsigned int code = lead;
-            size_t continuation = 0;
-
-            if (lead < 0x80) continuation = 0;
-            else if ((lead & 0xE0) == 0xC0) { code = lead & 0x1Fu; continuation = 1; }
-            else if ((lead & 0xF0) == 0xE0) { code = lead & 0x0Fu; continuation = 2; }
-            else if ((lead & 0xF8) == 0xF0) { code = lead & 0x07u; continuation = 3; }
-            else { result.push_back(L'\uFFFD'); i++; continue; }
-
-            if (i + continuation >= text.size()) { result.push_back(L'\uFFFD'); break; }
-
-            bool valid = true;
-            for (size_t k = 1; k <= continuation; k++)
+            if (Data.pbData)
             {
-                const unsigned char next = static_cast<unsigned char>(text[i + k]);
-                if ((next & 0xC0) != 0x80) { valid = false; break; }
-                code = (code << 6) | (next & 0x3Fu);
-            }
-            i += continuation + 1;
-
-            if (!valid) { result.push_back(L'\uFFFD'); continue; }
-            if (code <= 0xFFFF)
-            {
-                result.push_back(static_cast<wchar_t>(code));
-            }
-            else
-            {
-                code -= 0x10000u;
-                result.push_back(static_cast<wchar_t>(0xD800u + (code >> 10)));
-                result.push_back(static_cast<wchar_t>(0xDC00u + (code & 0x3FFu)));
+                SecureZeroMemory(Data.pbData, Data.cbData);
+                LocalFree(Data.pbData);
             }
         }
-        return result;
-    }
+    };
 
-    bool DpapiUnprotect(const std::vector<BYTE>& input, std::vector<BYTE>& output)
+    bool DpapiUnprotect(const std::vector<BYTE>& input, DATA_BLOB& output)
     {
         // Must match Btwu.Core.CredentialStore.Entropy.
         static const char kEntropyText[] = "Btwu.v1.credential";
@@ -274,14 +249,8 @@ namespace
         entropyBlob.cbData = static_cast<DWORD>(sizeof(kEntropyText) - 1);
         entropyBlob.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(kEntropyText));
 
-        DATA_BLOB outBlob{};
-        const BOOL ok = CryptUnprotectData(&inBlob, nullptr, &entropyBlob, nullptr, nullptr,
-                                           CRYPTPROTECT_UI_FORBIDDEN | CRYPTPROTECT_LOCAL_MACHINE, &outBlob);
-        if (!ok) return false;
-
-        output.assign(outBlob.pbData, outBlob.pbData + outBlob.cbData);
-        LocalFree(outBlob.pbData);
-        return true;
+        return CryptUnprotectData(&inBlob, nullptr, &entropyBlob, nullptr, nullptr,
+                                  CRYPTPROTECT_UI_FORBIDDEN, &output) != FALSE;
     }
 
     // Payload layout written by Btwu.Core.CredentialStore: user \n domain \n password \n sid
@@ -304,28 +273,29 @@ namespace
         CloseHandle(file);
         if (!ok || read != blob.size()) return false;
 
-        std::vector<BYTE> plain;
-        const bool decrypted = DpapiUnprotect(blob, plain);
-        SecureZeroMemory(blob.data(), blob.size());
-        if (!decrypted) return false;
-
-        std::string payload(reinterpret_cast<const char*>(plain.data()), plain.size());
-        SecureZeroMemory(plain.data(), plain.size());
-
-        const size_t first = payload.find('\n');
-        const size_t second = first == std::string::npos ? std::string::npos : payload.find('\n', first + 1);
-        const size_t third = second == std::string::npos ? std::string::npos : payload.find('\n', second + 1);
-        if (first == std::string::npos || second == std::string::npos) return false;
-
-        credential.User = Utf8ToWide(payload.substr(0, first));
-        credential.Domain = Utf8ToWide(payload.substr(first + 1, second - first - 1));
-        credential.Password = Utf8ToWide(payload.substr(
-            second + 1, (third == std::string::npos ? payload.size() : third) - second - 1));
-        if (third != std::string::npos)
-            credential.Sid = Utf8ToWide(payload.substr(third + 1));
-
-        SecureZeroMemory(&payload[0], payload.size());
-
+        Plaintext plain;
+        if (!DpapiUnprotect(blob, plain.Data) || !plain.Data.cbData) return false;
+        const char* cursor = reinterpret_cast<const char*>(plain.Data.pbData);
+        const char* end = cursor + plain.Data.cbData;
+        // Decode straight into the destination. Never make substring copies of the password.
+        for (auto field : { &credential.User, &credential.Domain, &credential.Password, &credential.Sid })
+        {
+            const char* start = cursor;
+            while (cursor < end && *cursor != '\n' && *cursor != '\0') ++cursor;
+            const int bytes = static_cast<int>(cursor - start);
+            if (bytes)
+            {
+                field->resize(bytes);
+                int chars = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, start, bytes, &(*field)[0], bytes);
+                if (chars <= 0) return false;
+                field->resize(chars);
+            }
+            if (field == &credential.Sid)
+            {
+                if (cursor != end) return false;
+            }
+            else if (cursor == end || *cursor++ != '\n') return false;
+        }
         if (credential.User.empty() || credential.Password.empty()) return false;
 
         // A local account is addressed as MACHINE\user; the CLI stores "." for "local".
@@ -516,41 +486,44 @@ namespace
 
     // ------------------------------------------------------------------ the offer gate, in one place
 
-    // Everything the provider knows about the unlock it would perform, computed *before* it tells
-    // LogonUI that a credential exists.
-    //
-    // WHY PRE-BUILD THE PAYLOAD. LogonUI's contract is: GetCredentialCount says "there is one
-    // credential, here is its index, and (optionally) auto-logon it", and only later does it call
-    // GetSerialization on that credential. Everything between those two calls is time in which the
-    // Bluetooth device can sleep, cred.bin can become unreadable, or the LSA package lookup can fail -
-    // and a provider that announced a credential and then could not deliver one is a provider that has
-    // broken its half of the deal while LogonUI waits. Measured on 2026-10-14: the logon UI went to
-    // its "waiting for the submission" state, GetSerialization was never even called, and the user was
-    // left with a lock screen showing no user tile, no password box and no PIN.
-    //
-    // So the whole submission - decrypt, identity check, LSA package id, packed blob - is prepared at
-    // enumeration time. GetSerialization then hands over bytes that already exist. A refusal costs the
-    // user nothing (LogonUI keeps its own UI); a broken promise costs them the machine.
+    // One owner, transferred from provider to tile and finally to LogonUI.
     struct PreparedUnlock
     {
-        StoredCredential Credential;
         ULONG PackageId = 0;
-        std::vector<BYTE> Blob;
+        BYTE* Blob = nullptr;
+        ULONG Size = 0;
         std::wstring Sid;
-        bool Ready = false;
+        long long Since = 0;
+        ULONGLONG KeyDeadline = 0;
+        bool OneClick = false;
+
+        PreparedUnlock() = default;
+        PreparedUnlock(const PreparedUnlock&) = delete;
+        PreparedUnlock& operator=(const PreparedUnlock&) = delete;
+        ~PreparedUnlock()
+        {
+            if (Blob)
+            {
+                SecureZeroMemory(Blob, Size);
+                CoTaskMemFree(Blob);
+            }
+        }
+
+        bool Current() const
+        {
+            const auto p = Btwu::ReadPresence();
+            return Blob && p.SinceTicks == Since && p.OneClick == OneClick &&
+                   Btwu::ShouldUnlock(p) && !Btwu::IsDisabled() &&
+                   (!OneClick || Btwu::OneClickMatches(Sid));
+        }
     };
 
-    // The one and only answer to "may this provider offer a credential right now?".
-    //
-    // Deliberately a single function shared by GetCredentialCount (what LogonUI asks to decide whether
-    // our tile exists at all) and GetCredentialAt (what it calls to actually obtain it). Two copies of
-    // this reasoning is how you end up reporting zero and then handing one over anyway, and this
-    // provider has already taken the lock screen's UI away once. Everything here fails closed.
     bool MayOfferCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, PreparedUnlock& prepared,
                             std::wstring& why)
     {
         why.clear();
-        prepared = PreparedUnlock{};
+        if (scenario != CPUS_UNLOCK_WORKSTATION && scenario != CPUS_LOGON) return false;
+        StoredCredential credential;
 
         // (1) Is the trigger device here, and is the agent's claim still fresh? A stale heartbeat means
         //     the agent is gone or hung, and "the keyboard is present" can no longer be trusted.
@@ -573,14 +546,14 @@ namespace
 
         // (3) Can the identity in cred.bin be attached to the user at THIS lock screen? See
         //     Btwu::SessionUserSid. This is the check that exists because of 2026-10-14.
-        if (!LoadStoredCredential(prepared.Credential))
+        if (!LoadStoredCredential(credential))
         {
             why = L"cannot load or decrypt cred.bin";
             return false;
         }
-        if (prepared.Credential.Sid.empty())
+        if (!LocalAccountSid(credential.Sid))
         {
-            why = L"cred.bin carries no SID - re-run 'btwu enroll'";
+            why = L"cred.bin carries no valid account SID - re-run 'KineWinUnlock enroll'";
             return false;
         }
 
@@ -590,13 +563,19 @@ namespace
             why = L"cannot resolve the SID of the user at this lock screen - refusing rather than guess";
             return false;
         }
-        if (!EqualSidText(prepared.Credential.Sid, sessionSid))
+        if (!EqualSidText(credential.Sid, sessionSid))
         {
-            why = L"cred.bin holds " + prepared.Credential.Sid + L" but this session is " + sessionSid +
-                  L" - re-run 'btwu enroll' while signed in as that user";
+            why = L"cred.bin holds " + credential.Sid + L" but this session is " + sessionSid +
+                  L" - re-run 'KineWinUnlock enroll' while signed in as that user";
             return false;
         }
-        prepared.Sid = prepared.Credential.Sid;
+        if (presence.OneClick && !Btwu::OneClickMatches(sessionSid))
+        {
+            why = L"one-click mode requires the opted-in console session";
+            return false;
+        }
+        prepared.OneClick = presence.OneClick;
+        prepared.Sid = credential.Sid;
 
         // (4) Resolve the authentication package and pack the blob now, so that the promise made by
         //     GetCredentialCount is one this provider can actually keep.
@@ -606,48 +585,15 @@ namespace
             return false;
         }
 
-        BYTE* blob = nullptr;
-        ULONG blobBytes = 0;
-
-        // The message type follows the SCENARIO, not the "this is an unlock" instinct. Getting this
-        // wrong is what made every submission fail on 2026-10-14 with 0xC000006D / 0xC00000E5 - LSA
-        // answered STATUS_INTERNAL_ERROR, which looks like a bad password and is not.
-        //
-        //   CPUS_UNLOCK_WORKSTATION (2) -> KerbWorkstationUnlockLogon (7)
-        //   CPUS_LOGON              (1) -> KerbInteractiveLogon        (2)
-        //
-        // Reference implementations agree, and both pack the strings exactly as this file does (byte
-        // offsets, MaximumLength == Length, CoTaskMemAlloc):
-        //
-        //   * Chromium's credential_provider/gaiacp/auth_utils.cc, KerbInteractiveUnlockLogonInit:
-        //       case CPUS_UNLOCK_WORKSTATION: MessageType = KerbWorkstationUnlockLogon; break;
-        //       case CPUS_LOGON:              MessageType = KerbInteractiveLogon;      break;
-        //     with the remark that CredPackAuthenticationBuffer always yields KerbInteractiveLogon and
-        //     "if we only handled CPUS_LOGON, this drawback would not be a problem".
-        //   * Microsoft's own CredentialProvider sample, which passes its scenario number into
-        //     KerbInteractiveUnlockLogonInit for precisely this decision.
-        //
-        // THE TRAP THIS FILE FELL INTO: Windows 10/11 report the LOCK SCREEN as CPUS_LOGON - the
-        // platform merged the two scenarios - so the instinct is to treat it as the unlock scenario
-        // all the way down, message type included. That is wrong. The merging changes which scenario
-        // NUMBER arrives, not what LSA expects inside the blob. KerbWorkstationUnlockLogon tells LSA
-        // to unlock the session named by LogonId, and LogonId is deliberately left zero here for
-        // Winlogon to fill in; LSA cannot resolve a zero LUID, so it fails before ever comparing the
-        // password. KerbInteractiveLogon asks for no such session and carries no such requirement.
-        //
-        // The struct stays KERB_INTERACTIVE_UNLOCK_LOGON in both cases - only MessageType differs.
-        const KERB_LOGON_SUBMIT_TYPE messageType = MessageTypeForScenario(scenario);
-        if (!BuildUnlockSerialization(prepared.Credential, messageType, &blob, &blobBytes) ||
-            blob == nullptr || blobBytes == 0)
+        // Windows 10/11 also use CPUS_LOGON at a lock screen. The packed message
+        // type must still follow the supplied scenario.
+        prepared.Since = presence.SinceTicks;
+        if (!BuildUnlockSerialization(credential, MessageTypeForScenario(scenario),
+                                      &prepared.Blob, &prepared.Size))
         {
             why = L"cannot build the unlock serialization";
             return false;
         }
-        static_assert(sizeof(BYTE) == 1, "byte copy below assumes bytes");
-        prepared.Blob.assign(blob, blob + blobBytes);
-        CoTaskMemFree(blob);
-
-        prepared.Ready = true;
         return true;
     }
 
@@ -681,6 +627,7 @@ namespace
             }
             if (events != nullptr)
                 CoMarshalInterThreadInterfaceInStream(IID_ICredentialProviderEvents, events, &m_stream);
+            m_dropEvents = false;
             m_context = context;
             m_adoptStream = true;
             LeaveCriticalSection(&m_lock);
@@ -702,7 +649,13 @@ namespace
         {
             InitializeCriticalSection(&m_lock);
             m_wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            m_lastDecision = Btwu::ShouldUnlock(Btwu::ReadPresence());
+            m_lastConnection = ActiveConnection();
+        }
+
+        static long long ActiveConnection()
+        {
+            const auto p = Btwu::ReadPresence();
+            return Btwu::ShouldUnlock(p) && !Btwu::IsDisabled() ? p.SinceTicks : 0;
         }
 
         ~PresenceWatcher()
@@ -784,25 +737,29 @@ namespace
                         events = nullptr;
                     }
 
-                    const bool decision = Btwu::ShouldUnlock(Btwu::ReadPresence());
-                    if (events != nullptr && decision != self->m_lastDecision)
+                    if (!events)
                     {
-                        // Only a transition is worth a callback: LogonUI re-enumerates on every
-                        // CredentialsChanged, and our gate re-reads presence.dat each time it does.
-                        // This is what makes the credential appear the moment the keyboard reconnects
-                        // instead of waiting for the user to touch the screen.
-                        LogLine(L"presence changed -> notifying LogonUI (unlock=%s)",
-                                decision ? L"yes" : L"no");
-                        events->CredentialsChanged(context);
+                        WaitForSingleObject(self->m_wake, INFINITE);
+                        continue;
                     }
-                    self->m_lastDecision = decision;
+                    // A fast disconnect/reconnect may collapse into one directory notification.
+                    // Refresh on connection identity as well as on presence/absence.
+                    const auto connection = ActiveConnection();
+                    if (connection != self->m_lastConnection && SUCCEEDED(events->CredentialsChanged(context)))
+                        self->m_lastConnection = connection;
 
                     if (change != INVALID_HANDLE_VALUE)
                     {
                         const HANDLE handles[2] = { self->m_wake, change };
                         const DWORD signalled = WaitForMultipleObjects(2, handles, FALSE, kPresenceRecheckMs);
                         if (signalled == WAIT_OBJECT_0 + 1)
-                            FindNextChangeNotification(change);
+                        {
+                            if (!FindNextChangeNotification(change))
+                            {
+                                FindCloseChangeNotification(change);
+                                change = INVALID_HANDLE_VALUE;
+                            }
+                        }
                     }
                     else
                     {
@@ -832,60 +789,59 @@ namespace
         UINT_PTR m_context = 0;
         bool m_adoptStream = false;
         bool m_dropEvents = false;
-        bool m_lastDecision = false;
+        long long m_lastConnection = 0;
     };
 
     // ------------------------------------------------------------------------------- field layout
 
-    enum FIELD_ID
-    {
-        FI_LABEL = 0,
-        FI_STATUS = 1,
-        FI_ENTRY = 2,
-        FI_SUBMIT = 3,
-        FI_COUNT = 4,
-    };
+    enum FIELD_ID { FI_LOGO, FI_PROVIDER_LABEL, FI_ENTRY, FI_SUBMIT, FI_COUNT };
 
-    // WHY THERE IS AN EDITABLE FIELD ON A TILE THAT HAS NOTHING TO TYPE.
-    //
-    // Without it, pressing Enter at the lock screen did nothing and the only way to submit was to
-    // click the submit button (LogonUI draws it as the right-arrow button). The reason is documented
-    // in Microsoft's Credential Provider Technical Reference, on CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE:
-    //
-    //     CPFIS_FOCUSED - ... This interactive state MAY NOT BE SPECIFIED FOR UN-EDITABLE FIELD TYPES.
-    //
-    // With LARGE_TEXT / SMALL_TEXT / SUBMIT_BUTTON only, no field in the tile can hold keyboard focus,
-    // so there is nothing for the Enter key to be delivered to. An empty CPFT_EDIT_TEXT carrying
-    // CPFIS_FOCUSED is the supported way to give the tile a keyboard target; whatever the user types
-    // is ignored, because the credential being submitted was decrypted and packed long before this
-    // object existed.
+    constexpr wchar_t kReady[] = L"Kine_Unlocked";
+    constexpr wchar_t kLocked[] = L"Kine_Locked";
     const CREDENTIAL_PROVIDER_FIELD_DESCRIPTOR g_fieldDescriptors[FI_COUNT] =
     {
-        { FI_LABEL,  CPFT_LARGE_TEXT,    const_cast<PWSTR>(L"蓝牙在场解锁"), { 0 } },
-        { FI_STATUS, CPFT_SMALL_TEXT,    const_cast<PWSTR>(L""),            { 0 } },
-        { FI_ENTRY,  CPFT_EDIT_TEXT,     const_cast<PWSTR>(L"按回车解锁"),   { 0 } },
-        { FI_SUBMIT, CPFT_SUBMIT_BUTTON, const_cast<PWSTR>(L"解锁"),        { 0 } },
+        { FI_LOGO, CPFT_TILE_IMAGE, const_cast<PWSTR>(kReady), CPFG_CREDENTIAL_PROVIDER_LOGO },
+        { FI_PROVIDER_LABEL, CPFT_SMALL_TEXT, const_cast<PWSTR>(kReady), CPFG_CREDENTIAL_PROVIDER_LABEL },
+        { FI_ENTRY, CPFT_EDIT_TEXT, const_cast<PWSTR>(kReady), GUID_NULL },
+        { FI_SUBMIT, CPFT_SUBMIT_BUTTON, const_cast<PWSTR>(L""), GUID_NULL },
     };
 
-    const wchar_t* kLabel = L"蓝牙在场解锁";
-    const wchar_t* kStatusPresent = L"已检测到触发设备";
-    const wchar_t* kStatusAbsent = L"触发设备不在场";
-    const wchar_t* kEntry = L"";
-    const wchar_t* kSubmit = L"解锁";
+    // CredentialsChanged can retire the originating tile before GetCredentialCount.
+    // Keep only the connection epoch and a short deadline on the provider apartment.
+    struct KeyRequest
+    {
+        ICredentialProviderEvents* Events;
+        UINT_PTR Context;
+        ULONGLONG Deadline = 0;
+        long long Since = 0;
 
-    // ------------------------------------------------------------------------------ credential
+        KeyRequest(ICredentialProviderEvents* events, UINT_PTR context) : Events(events), Context(context)
+        {
+            Events->AddRef();
+        }
+        ~KeyRequest() { Events->Release(); }
 
-    // IConnectableCredentialProviderCredential is deliberately not implemented: in the Windows SDK
-    // it re-inherits ICredentialProviderCredential, which would hand this class two IUnknown
-    // subobjects and break COM identity. The unlock scenario does not need it.
+        void Cancel() { Deadline = 0; }
+
+        bool Pending(long long since) const
+        {
+            return Deadline && Since == since && GetTickCount64() <= Deadline;
+        }
+
+        void Request(long long since)
+        {
+            if (Pending(since)) return;
+            Since = since;
+            Deadline = GetTickCount64() + 1500;
+            if (FAILED(Events->CredentialsChanged(Context))) Cancel();
+        }
+    };
+
     class CBtwuCredential : public ICredentialProviderCredential2
     {
     public:
-        // Takes the unlock the provider already prepared. Nothing is read from disk here: by the time
-        // this object exists, cred.bin has been decrypted, the identity has been checked against the
-        // signed-in user, and the packed blob is sitting in memory.
-        explicit CBtwuCredential(CREDENTIAL_PROVIDER_USAGE_SCENARIO scenario, PreparedUnlock prepared)
-            : m_scenario(scenario), m_prepared(std::move(prepared))
+        CBtwuCredential(std::unique_ptr<PreparedUnlock> prepared, const std::shared_ptr<KeyRequest>& keys)
+            : m_prepared(std::move(prepared)), m_keys(keys)
         {
             InterlockedIncrement(&g_referenceCount);
         }
@@ -917,40 +873,31 @@ namespace
         }
 
         // ICredentialProviderCredential
-        IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents* events) override
+        IFACEMETHODIMP Advise(ICredentialProviderCredentialEvents*) override { return S_OK; }
+
+        IFACEMETHODIMP UnAdvise() override { return SetDeselected(); }
+
+        IFACEMETHODIMP SetSelected(BOOL* autoLogon) override
         {
-            if (m_events != nullptr) m_events->Release();
-            m_events = events;
-            if (m_events != nullptr) m_events->AddRef();
-            return S_OK;
+            if (!autoLogon) return E_POINTER;
+            *autoLogon = FALSE;
+            BTWU_COM_GUARD({
+                m_selected = true;
+                const bool requested = m_prepared->KeyDeadline &&
+                                       GetTickCount64() <= m_prepared->KeyDeadline;
+                if ((requested || (!m_prepared->OneClick && Btwu::AutoSubmitUnlock())) && m_prepared->Current())
+                    *autoLogon = TRUE;
+                return S_OK;
+            })
         }
 
-        IFACEMETHODIMP UnAdvise() override
+        IFACEMETHODIMP SetDeselected() override
         {
-            if (m_events != nullptr) { m_events->Release(); m_events = nullptr; }
+            m_selected = false;
+            // Do not revoke a request already handed to the provider for re-enumeration.
+            m_prepared->KeyDeadline = 0;
             return S_OK;
         }
-
-        IFACEMETHODIMP SetSelected(BOOL* pbAutoLogon) override
-        {
-            // pbAutoLogon means "submit this credential without waiting for the user". The default is
-            // FALSE, and that default is the whole safety story:
-            //
-            //   FALSE - our tile is simply the selected one. The lock screen looks exactly as it always
-            //           does (user tile, PIN, password box, fingerprint) and the user presses Enter or
-            //           clicks 解锁 to have the stored password submitted. Because nothing has been
-            //           announced to LogonUI in advance, there is no state it can get stuck in.
-            //   TRUE  - LogonUI submits immediately, which makes a manual Win+L bounce straight back to
-            //           the desktop. Enabled by the `autosubmit` marker file, and only safe because
-            //           MayOfferCredential has already validated and packed the whole submission.
-            const bool autoSubmit = Btwu::AutoSubmitUnlock();
-            if (pbAutoLogon != nullptr) *pbAutoLogon = autoSubmit ? TRUE : FALSE;
-            LogLine(L"SetSelected -> pbAutoLogon=%d (autosubmit %s, prepared=%d)",
-                    autoSubmit ? 1 : 0, autoSubmit ? L"on" : L"off", m_prepared.Ready ? 1 : 0);
-            return S_OK;
-        }
-
-        IFACEMETHODIMP SetDeselected() override { return S_OK; }
 
         IFACEMETHODIMP GetFieldState(DWORD fieldId, CREDENTIAL_PROVIDER_FIELD_STATE* pcpfs,
                                      CREDENTIAL_PROVIDER_FIELD_INTERACTIVE_STATE* pcpfis) override
@@ -960,13 +907,12 @@ namespace
 
             switch (fieldId)
             {
-            case FI_LABEL:  *pcpfs = CPFS_DISPLAY_IN_BOTH;          return S_OK;
-            case FI_STATUS: *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE; return S_OK;
+            case FI_PROVIDER_LABEL: *pcpfs = CPFS_HIDDEN; return S_OK;
+            case FI_LOGO: *pcpfs = CPFS_DISPLAY_IN_BOTH; return S_OK;
             case FI_SUBMIT: *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE; return S_OK;
             case FI_ENTRY:
                 // The point of this field: it is the only thing in the tile that can take keyboard
-                // focus, and a focused edit field is what makes Enter reach the submit button. See the
-                // field-layout note above.
+                // focus, and a focused edit field is what makes Enter reach the submit button.
                 *pcpfs = CPFS_DISPLAY_IN_SELECTED_TILE;
                 *pcpfis = CPFIS_FOCUSED;
                 return S_OK;
@@ -979,19 +925,23 @@ namespace
             if (ppwsz == nullptr) return E_POINTER;
             switch (fieldId)
             {
-            case FI_LABEL:  return SHStrDupW(kLabel, ppwsz);
-            case FI_STATUS: return SHStrDupW(
-                Btwu::ShouldUnlock(Btwu::ReadPresence()) ? kStatusPresent : kStatusAbsent, ppwsz);
-            case FI_ENTRY:  return SHStrDupW(kEntry, ppwsz);
-            case FI_SUBMIT: return SHStrDupW(kSubmit, ppwsz);
-            default:        return E_INVALIDARG;
+            case FI_PROVIDER_LABEL:
+                BTWU_COM_GUARD({
+                    return SHStrDupW(m_prepared->Current() ? kReady : kLocked, ppwsz);
+                })
+            case FI_ENTRY:
+            case FI_SUBMIT: return SHStrDupW(L"", ppwsz);
+            default: return E_INVALIDARG;
             }
         }
 
-        IFACEMETHODIMP GetBitmapValue(DWORD, HBITMAP* phbmp) override
+        IFACEMETHODIMP GetBitmapValue(DWORD fieldId, HBITMAP* phbmp) override
         {
-            if (phbmp != nullptr) *phbmp = nullptr;
-            return E_NOTIMPL;
+            if (!phbmp) return E_POINTER;
+            *phbmp = nullptr;
+            if (fieldId != FI_LOGO) return E_INVALIDARG;
+            *phbmp = Btwu::TileLogo();
+            return *phbmp ? S_OK : E_OUTOFMEMORY;
         }
 
         IFACEMETHODIMP GetCheckboxValue(DWORD, BOOL* pbChecked, PWSTR* ppwszLabel) override
@@ -1021,13 +971,17 @@ namespace
 
         IFACEMETHODIMP SetStringValue(DWORD fieldId, PCWSTR value) override
         {
-            // Deliberately discard whatever the user types. The credential being submitted was
-            // decrypted, identity-checked and packed during enumeration, so nothing typed here can
-            // change it - accepting and ignoring is what keeps the box editable (and therefore
-            // focusable, and therefore able to deliver Enter). E_NOTIMPL would make LogonUI treat the
-            // field as read-only and the whole point of it would be lost.
-            (void)value;
-            return fieldId == FI_ENTRY ? S_OK : E_INVALIDARG;
+            if (fieldId != FI_ENTRY) return E_INVALIDARG;
+            // LogonUI owns keyboard focus. Never store, log or simulate keystrokes.
+            if (!m_selected || !value || !*value) return S_OK;
+            BTWU_COM_GUARD({
+                auto keys = m_keys.lock();
+                if (m_prepared->KeyDeadline && GetTickCount64() > m_prepared->KeyDeadline)
+                    m_prepared->KeyDeadline = 0;
+                if (keys && !m_prepared->KeyDeadline && m_prepared->Current())
+                    keys->Request(m_prepared->Since);
+                return S_OK;
+            })
         }
 
         IFACEMETHODIMP SetCheckboxValue(DWORD, BOOL) override { return E_NOTIMPL; }
@@ -1043,70 +997,26 @@ namespace
             if (ppwszOptionalStatusText != nullptr) *ppwszOptionalStatusText = nullptr;
             if (pcpsiOptionalStatusIcon != nullptr) *pcpsiOptionalStatusIcon = CPSI_NONE;
 
-            // The only place in this DLL that allocates on a path LogonUI drives, so it is also the only
-            // place a std::bad_alloc could reach LogonUI. Guarded: on any failure the provider offers
-            // nothing and the built-in password tile stays exactly as it was.
+            *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
+            ZeroMemory(pcpcs, sizeof(*pcpcs));
             BTWU_COM_GUARD({
-                *pcpgsr = CPGSR_NO_CREDENTIAL_NOT_FINISHED;
-                ZeroMemory(pcpcs, sizeof(*pcpcs));
-
-                // The blob was decrypted, validated and packed during enumeration, so nothing here can
-                // fail for a technical reason any more. The only things re-read are the two emergency
-                // switches, because they are two file existence tests and the operator asking for them
-                // outranks everything else.
-                //
-                // Deliberately NOT the presence decision. Presence is judged once, when the lock screen
-                // appears - that is the moment the answer matters. Re-judging it here would mean a
-                // keyboard that dozes off while the user is pressing Enter silently cancels the unlock:
-                // the user gets no error, no message, nothing happens, and the obvious conclusion is
-                // that the feature is broken. The gap being protected is milliseconds in auto mode and
-                // however long the user takes to press a key in the default mode, with that user
-                // standing in front of the screen - so the presence window it costs is worth far less
-                // than a silently dropped unlock.
-                if (Btwu::IsDisabled() || Btwu::IsPaused())
+                if (auto keys = m_keys.lock()) keys->Cancel();
+                if (m_prepared->KeyDeadline && GetTickCount64() > m_prepared->KeyDeadline)
                 {
-                    LogLine(L"GetSerialization: disable.cp or pause.until is in force, refusing");
-                    return E_FAIL;
+                    m_prepared->KeyDeadline = 0;
+                    return S_OK;
                 }
+                std::wstring sid;
+                if (!Btwu::SessionUserSid(sid) || !EqualSidText(sid, m_prepared->Sid) ||
+                    !m_prepared->Current()) return S_OK;
 
-                if (!m_prepared.Ready || m_prepared.Blob.empty())
-                {
-                    LogLine(L"GetSerialization: nothing was prepared - refusing");
-                    return E_FAIL;
-                }
-
-                // LogonUI frees rgbSerialization with CoTaskMemFree, so the bytes need their own
-                // CoTaskMem allocation rather than a pointer into the std::vector that owns them.
-                auto* serialization = static_cast<BYTE*>(CoTaskMemAlloc(m_prepared.Blob.size()));
-                if (serialization == nullptr) return E_OUTOFMEMORY;
-                memcpy(serialization, m_prepared.Blob.data(), m_prepared.Blob.size());
-
-                pcpcs->ulAuthenticationPackage = m_prepared.PackageId;
+                LogLine(L"GetSerialization: submitted (%s)",
+                        m_prepared->KeyDeadline ? L"key confirmation" : L"standard");
+                pcpcs->ulAuthenticationPackage = m_prepared->PackageId;
                 pcpcs->clsidCredentialProvider = CLSID_BtwuCredProv;
-                pcpcs->rgbSerialization = serialization;
-                pcpcs->cbSerialization = static_cast<ULONG>(m_prepared.Blob.size());
-
-                SecureZeroMemory(&m_prepared.Credential.Password[0],
-                                 m_prepared.Credential.Password.size() * sizeof(wchar_t));
-
-                // Describe what we ACTUALLY packed, read back out of the bytes themselves rather
-                // than re-derived from the scenario: these are the bytes LSA will receive, so the log
-                // cannot drift from them. MessageType sits at offset 0, so reading it needs no more
-                // than the size check - the string fields are byte offsets and must not be followed.
-                const auto* packedBlob =
-                    reinterpret_cast<const KERB_INTERACTIVE_UNLOCK_LOGON*>(m_prepared.Blob.data());
-                const KERB_LOGON_SUBMIT_TYPE packedType =
-                    m_prepared.Blob.size() >= sizeof(KERB_INTERACTIVE_UNLOCK_LOGON)
-                        ? packedBlob->Logon.MessageType
-                        : KerbInteractiveLogon;
-
+                pcpcs->rgbSerialization = std::exchange(m_prepared->Blob, nullptr);
+                pcpcs->cbSerialization = m_prepared->Size;
                 *pcpgsr = CPGSR_RETURN_CREDENTIAL_FINISHED;
-                LogLine(L"GetSerialization: submitted %s for %s (%llu bytes, scenario %u)",
-                        packedType == KerbWorkstationUnlockLogon
-                            ? L"workstation-unlock blob" : L"interactive-logon blob",
-                        m_prepared.Credential.User.c_str(),
-                        static_cast<unsigned long long>(m_prepared.Blob.size()),
-                        static_cast<unsigned>(m_scenario));
                 return S_OK;
             })
         }
@@ -1143,47 +1053,19 @@ namespace
             if (ppszSid == nullptr) return E_POINTER;
             *ppszSid = nullptr;
 
-            // Nothing is read or decrypted here any more: the provider only ever constructs this object
-            // with a SID it has already checked, and only when that SID is provably the SID of the user
-            // at this lock screen. Returning E_NOTIMPL is still legal and means "unknown user".
-            //
-            // THIS VALUE DECIDES WHETHER THE LOCK SCREEN RENDERS AT ALL. LogonUI uses it to attach the
-            // credential to a user tile, and in the merged scenario it is the only thing that tells
-            // LogonUI which tile this belongs to. Handing it a SID that belongs to no user attached to
-            // this session is what took the lock screen's UI away on 2026-10-14: no user tile, no
-            // password box, no PIN; only Windows Hello still worked. The check that prevents a repeat
-            // now lives in MayOfferCredential, *before* anything is offered, and this line is what makes
-            // the value diagnosable in one look.
-            BTWU_COM_GUARD({
-                LogLine(L"GetUserSid -> %s", m_prepared.Sid.empty() ? L"(none)" : m_prepared.Sid.c_str());
-                if (m_prepared.Sid.empty() || !LocalAccountSid(m_prepared.Sid))
-                {
-                    // Refusing is the safe answer: an unknown SID leaves the credential unattachable to
-                    // a user, and LogonUI is better off without it than with a bogus one.
-                    LogLine(L"  refused: not a local account SID - re-run 'btwu enroll' to rewrite it");
-                    return E_NOTIMPL;
-                }
-
-                const size_t bytes = (m_prepared.Sid.size() + 1) * sizeof(wchar_t);
-                auto* copy = static_cast<PWSTR>(CoTaskMemAlloc(bytes));
-                if (copy == nullptr) return E_OUTOFMEMORY;
-                memcpy(copy, m_prepared.Sid.c_str(), bytes);
-                *ppszSid = copy;
-                return S_OK;
-            })
+            return SHStrDupW(m_prepared->Sid.c_str(), ppszSid);
         }
 
     private:
         ~CBtwuCredential()
         {
-            if (m_events != nullptr) m_events->Release();
             InterlockedDecrement(&g_referenceCount);
         }
 
         long m_references = 1;
-        CREDENTIAL_PROVIDER_USAGE_SCENARIO m_scenario = CPUS_INVALID;
-        ICredentialProviderCredentialEvents* m_events = nullptr;
-        PreparedUnlock m_prepared;
+        bool m_selected = false;
+        std::unique_ptr<PreparedUnlock> m_prepared;
+        std::weak_ptr<KeyRequest> m_keys;
     };
 
     // -------------------------------------------------------------------------------- provider
@@ -1222,6 +1104,9 @@ namespace
             // crossing a COM boundary hands the sign-in UI garbage. Failing this call is harmless -
             // LogonUI just ignores the provider and the built-in tiles behave exactly as before.
             BTWU_COM_GUARD({
+                m_scenario = CPUS_INVALID;
+                m_prepared.reset();
+                if (m_keys) m_keys->Cancel();
                 LogLine(L"SetUsageScenario(%u) in pid %lu", static_cast<unsigned>(scenario),
                         GetCurrentProcessId());
 
@@ -1288,12 +1173,18 @@ namespace
 
         IFACEMETHODIMP Advise(ICredentialProviderEvents* events, UINT_PTR context) override
         {
-            PresenceWatcher::Instance().Advise(events, context);
-            return S_OK;
+            BTWU_COM_GUARD({
+                m_keys.reset();
+                if (events) m_keys = std::make_shared<KeyRequest>(events, context);
+                PresenceWatcher::Instance().Advise(events, context);
+                return S_OK;
+            })
         }
 
         IFACEMETHODIMP UnAdvise() override
         {
+            m_keys.reset();
+            m_prepared.reset();
             PresenceWatcher::Instance().Unadvise();
             return S_OK;
         }
@@ -1334,77 +1225,64 @@ namespace
             if (pdwCount == nullptr || pdwDefault == nullptr || pbAutoLogonWithDefault == nullptr)
                 return E_POINTER;
 
+            *pdwCount = 0;
+            *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
+            *pbAutoLogonWithDefault = FALSE;
             BTWU_COM_GUARD({
-                // Re-evaluated on every enumeration, including the re-enumeration LogonUI performs when
-                // the watcher raises CredentialsChanged. MayOfferCredential carries the reasoning; this
-                // call is the only place the policy is applied.
-                //
-                // Note what this does NOT do: it does not announce an auto-logon unless the operator
-                // asked for one. In the default mode the credential is offered as the default *tile*
-                // and LogonUI keeps its own sign-in UI on screen, so pressing Enter submits the stored
-                // password. That is what makes the failure mode of 2026-10-14 unreachable.
+                m_prepared.reset();
+                auto prepared = std::make_unique<PreparedUnlock>();
                 std::wstring why;
-                m_prepared = PreparedUnlock{};
-                const bool offer = MayOfferCredential(m_scenario, m_prepared, why);
-
-                const bool autoSubmit = offer && Btwu::AutoSubmitUnlock();
-
-                if (offer)
+                if (!MayOfferCredential(m_scenario, *prepared, why))
                 {
-                    *pdwCount = 1;
-                    *pdwDefault = 0;
-                    *pbAutoLogonWithDefault = autoSubmit ? TRUE : FALSE;
+                    if (m_keys) m_keys->Cancel();
+                    LogLine(L"GetCredentialCount -> count=0: %s", why.c_str());
+                    return S_OK;
                 }
-                else
+                if (m_keys)
                 {
-                    // Invisible: the built-in providers handle the lock screen exactly as before.
-                    *pdwCount = 0;
-                    *pdwDefault = CREDENTIAL_PROVIDER_NO_DEFAULT;
-                    *pbAutoLogonWithDefault = FALSE;
+                    if (m_keys->Pending(prepared->Since))
+                    {
+                        prepared->KeyDeadline = m_keys->Deadline;
+                        LogLine(L"GetCredentialCount: confirmed, requesting submission");
+                    }
+                    else m_keys->Cancel();
                 }
-
-                if (offer)
-                {
-                    LogLine(L"GetCredentialCount -> count=1 default=0 autoLogon=%d (scenario=%u, "
-                            L"autosubmit marker %s, prepared %llu bytes for %s)",
-                            autoSubmit ? 1 : 0, static_cast<unsigned>(m_scenario),
-                            Btwu::AutoSubmitUnlock() ? L"present" : L"absent",
-                            static_cast<unsigned long long>(m_prepared.Blob.size()),
-                            m_prepared.Credential.User.c_str());
-                }
-                else
-                {
-                    LogLine(L"GetCredentialCount -> count=0 (scenario=%u): %s",
-                            static_cast<unsigned>(m_scenario), why.c_str());
-                }
+                const bool submit = prepared->KeyDeadline || (!prepared->OneClick && Btwu::AutoSubmitUnlock());
+                m_prepared = std::move(prepared);
+                *pdwCount = 1;
+                *pdwDefault = 0;
+                *pbAutoLogonWithDefault = submit ? TRUE : FALSE;
                 return S_OK;
             })
         }
 
         IFACEMETHODIMP GetCredentialAt(DWORD index, ICredentialProviderCredential** ppcpc) override
         {
-            if (ppcpc == nullptr) return E_POINTER;
+            if (!ppcpc) return E_POINTER;
             *ppcpc = nullptr;
             if (index != 0) return E_INVALIDARG;
 
-            // The same gate GetCredentialCount just answered with, and the same prepared payload it
-            // measured. LogonUI only ever asks for indices below the count it was given, so this is belt
-            // and braces - but a provider that can be talked into handing over a credential it said it
-            // did not have is exactly the class of surprise that took the lock screen's UI away once.
-            std::wstring why;
-            PreparedUnlock prepared;
-            const bool offer = MayOfferCredential(m_scenario, prepared, why);
-            LogLine(L"GetCredentialAt(0) in scenario %u -> %s", static_cast<unsigned>(m_scenario),
-                    offer ? L"offered" : L"refused (the count said zero)");
-            if (!offer) return E_INVALIDARG;
-
-            auto* credential = new (std::nothrow) CBtwuCredential(m_scenario, std::move(prepared));
-            if (credential == nullptr) return E_OUTOFMEMORY;
-
-            const HRESULT hr = credential->QueryInterface(IID_ICredentialProviderCredential,
-                                                          reinterpret_cast<void**>(ppcpc));
-            credential->Release();
-            return hr;
+            BTWU_COM_GUARD({
+                auto prepared = std::move(m_prepared);
+                if (!prepared)
+                {
+                    prepared = std::make_unique<PreparedUnlock>();
+                    std::wstring why;
+                    if (!MayOfferCredential(m_scenario, *prepared, why)) return E_INVALIDARG;
+                }
+                // Counting does not consume a key. Transfer it exactly once to the
+                // new credential and honour it in both LogonUI submission paths.
+                if (prepared->KeyDeadline)
+                {
+                    if (!m_keys || !m_keys->Pending(prepared->Since) ||
+                        m_keys->Deadline != prepared->KeyDeadline)
+                        return E_INVALIDARG;
+                    m_keys->Cancel();
+                }
+                if (!prepared->Current()) return E_INVALIDARG;
+                *ppcpc = new (std::nothrow) CBtwuCredential(std::move(prepared), m_keys);
+                return *ppcpc ? S_OK : E_OUTOFMEMORY;
+            })
         }
 
     private:
@@ -1412,11 +1290,8 @@ namespace
 
         long m_references = 1;
         CREDENTIAL_PROVIDER_USAGE_SCENARIO m_scenario = CPUS_INVALID;
-
-        // Kept between GetCredentialCount and GetCredentialAt so the log line in the latter can report
-        // what the former measured, and so a caller that inspects the provider after enumeration sees
-        // the same payload the credential was built from.
-        PreparedUnlock m_prepared;
+        std::unique_ptr<PreparedUnlock> m_prepared;
+        std::shared_ptr<KeyRequest> m_keys;
     };
 
     // --------------------------------------------------------------------------- class factory
